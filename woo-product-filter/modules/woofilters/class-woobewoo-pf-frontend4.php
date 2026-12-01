@@ -746,6 +746,11 @@ class WooBeWoo_PF_Frontend4 {
 		if ( ! $ctx['title'] && function_exists( 'woocommerce_page_title' ) && ! wp_doing_ajax() ) {
 			$ctx['title'] = woocommerce_page_title( false );
 		}
+		// 4.0.1: the search text, title and base are printed in markup WordPress may run a second shortcode pass
+		// over (block templates, the_content), so no brackets, as in WooBeWoo_PF_Query::from_params().
+		foreach ( array( 'search', 'title', 'base' ) as $key ) {
+			$ctx[ $key ] = str_replace( array( '[', ']' ), '', (string) $ctx[ $key ] );
+		}
 		return apply_filters( 'woobewoo_pf_frontend4_context', $ctx, $settings );
 	}
 
@@ -782,6 +787,9 @@ class WooBeWoo_PF_Frontend4 {
 			if ( is_wp_error( $ctx['base'] ) ) {
 				$ctx['base'] = home_url( '/' );
 			}
+		}
+		foreach ( array( 'search', 'title', 'base' ) as $key ) {
+			$ctx[ $key ] = str_replace( array( '[', ']' ), '', (string) $ctx[ $key ] );
 		}
 		return $ctx;
 	}
@@ -980,7 +988,8 @@ class WooBeWoo_PF_Frontend4 {
 			$q->set( 'posts_per_page', $per * $query->page );
 			$q->set( 'paged', 1 );
 		} else {
-			$q->set( 'paged', max( 1, (int) $query->page ) );
+			// 4.0.1: page 1 keeps paged = 0, as WordPress sets it, so WooCommerce still prints the category description.
+			$q->set( 'paged', $query->page > 1 ? (int) $query->page : 0 );
 		}
 		// Our own price range and stock are applied through post__in; remove WooCommerce's price meta query so a
 		// variable product whose variation matches is not dropped by the parent's min/max price.

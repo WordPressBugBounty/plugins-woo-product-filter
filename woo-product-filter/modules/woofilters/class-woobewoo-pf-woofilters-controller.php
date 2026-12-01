@@ -14,6 +14,20 @@ class WooBeWoo_PF_Woofilters_Controller extends WooBeWoo_PF_Controller {
 	protected $_code = 'woofilters';
 
 	/**
+	 * Largest page size the saved filter allows (count_product_shop, per-page dropdown), set per AJAX request.
+	 *
+	 * @since 4.0.1
+	 */
+	private $savedPerPage = 0;
+
+	/**
+	 * Whether the saved filter of the current AJAX request has a Sort by block (null outside that request).
+	 *
+	 * @since 4.0.1
+	 */
+	private $savedHasSort = null;
+
+	/**
 	 * Init.
 	 *
 	 * @version 3.1.7
@@ -105,6 +119,11 @@ class WooBeWoo_PF_Woofilters_Controller extends WooBeWoo_PF_Controller {
 			if ( ! $taxonomy && taxonomy_exists( $key ) ) {
 				// Key itself is taxonomy name, e.g. "product_cat", "product_tag", "pa_color"
 				$taxonomy = $key;
+			}
+			// 4.0.1: a key that is neither a taxonomy nor one of this plugin's filter parameters is ignored; before, any
+			// pair in the address (post_status, posts_per_page, ...) was written into the main query's variables.
+			if ( ! $taxonomy && ! WooBeWoo_PF_Woofilters::isFilterRequestKey( $key ) ) {
+				continue;
 			}
 
 			if ( $taxonomy ) {
@@ -253,6 +272,8 @@ class WooBeWoo_PF_Woofilters_Controller extends WooBeWoo_PF_Controller {
 	 * @version 3.4.0
 	 */
 	public function woobewoo_pf_save() {
+		// 4.0.1: the nonce and capability check comes first; the cache purge below used to run before it.
+		WooBeWoo_PF_Req::verifyRequest();
 
 		if ( is_plugin_active( 'litespeed-cache/litespeed-cache.php' ) ) {
 			do_action( 'litespeed_purge_all' ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound
@@ -263,8 +284,6 @@ class WooBeWoo_PF_Woofilters_Controller extends WooBeWoo_PF_Controller {
 				rocket_clean_domain();
 			}
 		}
-
-		WooBeWoo_PF_Req::verifyRequest();
 
 		$res = new WooBeWoo_PF_Response();
 		$id  = $this->getModel( 'woofilters' )->save( WooBeWoo_PF_Req::get( 'post' ) );
@@ -474,6 +493,9 @@ class WooBeWoo_PF_Woofilters_Controller extends WooBeWoo_PF_Controller {
 		$generalSettings             = WooBeWoo_PF_Utils::jsonDecode( $params['generalSettings'] );
 		$woocommerceSettings         = WooBeWoo_PF_Utils::jsonDecode( $params['woocommerceSettings'] );
 		$shortcodeAttr               = isset( $params['shortcodeAttr'] ) ? WooBeWoo_PF_Utils::jsonDecode( $params['shortcodeAttr'] ) : array();
+		$filtersDataBackend          = is_array( $filtersDataBackend ) ? $filtersDataBackend : array();
+		$queryvars                   = is_array( $queryvars ) ? $queryvars : array();
+		$filterSettings              = $this->secureFilterSettings( is_array( $filterSettings ) ? $filterSettings : array() );
 		$curUrl                      = esc_url_raw( wp_unslash( $_POST['currenturl'] ) ); // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotValidated
 		$queryvars['posts_per_page'] = isset( $filterSettings['count_product_shop'] ) && ! empty( $filterSettings['count_product_shop'] ) ? $filterSettings['count_product_shop'] : $queryvars['posts_per_page'];
 		$use_category_filtration     = isset( $filterSettings['use_category_filtration'] ) ? $filterSettings['use_category_filtration'] : 1;
@@ -558,6 +580,10 @@ class WooBeWoo_PF_Woofilters_Controller extends WooBeWoo_PF_Controller {
 				);
 			}
 			$args['paged'] = $paged;
+
+			// 4.0.1: keep the page size within what the shop and the saved filter allow.
+			$args['posts_per_page']      = $this->safePerPage( isset( $args['posts_per_page'] ) ? $args['posts_per_page'] : $queryvars['posts_per_page'] );
+			$queryvars['posts_per_page'] = $args['posts_per_page'];
 
 			// other plugin compatibility
 			class_exists( 'WC_pif' ) && add_filter( 'post_class', array( $this->getModule(), 'WC_pif_product_has_gallery' ) );
@@ -854,8 +880,9 @@ class WooBeWoo_PF_Woofilters_Controller extends WooBeWoo_PF_Controller {
 
 		// Data required for client-side updates.
 		$state = array(
-			'exists'      => $filterItems['exists'],
-			'existsUsers' => $filterItems['existsUsers'],
+			// 4.0.1: getFilterExistsItems() returns false when the filter has no taxonomy blocks; send null as before, without the PHP warning.
+			'exists'      => ( is_array( $filterItems ) && isset( $filterItems['exists'] ) ) ? $filterItems['exists'] : null,
+			'existsUsers' => ( is_array( $filterItems ) && isset( $filterItems['existsUsers'] ) ) ? $filterItems['existsUsers'] : null,
 			'recount'     => $recount,
 			'synchroId'   => $synchroFilterId,
 			'fid'         => $wpfFId,
@@ -974,6 +1001,69 @@ class WooBeWoo_PF_Woofilters_Controller extends WooBeWoo_PF_Controller {
 	 *
 	 * @return array
 	 */
+	/**
+	 * 4.0.1: settings that widen the query (private products, the third-party prefilter) come from the saved filter
+	 * (wpf_filter_id), not from the request; the prefilter is accepted only with the signature printed by the server
+	 * (see WooBeWoo_PF_Woofilters::defaultQuerySig()).
+	 *
+	 * @since 4.0.1
+	 */
+	private function secureFilterSettings( $filterSettings ) {
+		$saved    = array();
+		$filterId = isset( $_POST['wpf_filter_id'] ) ? absint( wp_unslash( $_POST['wpf_filter_id'] ) ) : 0; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- nonce checked by the caller.
+		if ( $filterId ) {
+			$row = $this->getModule()->getModel( 'woofilters' )->getById( $filterId );
+			if ( $row && ! empty( $row['setting_data'] ) ) {
+				$decoded = woobewoo_pf_decode_settings( $row['setting_data'] );
+				$saved   = ( isset( $decoded['settings'] ) && is_array( $decoded['settings'] ) ) ? $decoded['settings'] : array();
+			}
+		}
+		$isOn = function ( $key ) use ( $saved ) {
+			return isset( $saved[ $key ] ) && '1' === (string) $saved[ $key ];
+		};
+
+		$filterSettings['display_status_private'] = $isOn( 'display_status_private' );
+		$filterSettings['remove_actions']         = $isOn( 'remove_actions' );
+		$this->savedHasSort                       = ! empty( $saved['filters']['order'] ) && is_string( $saved['filters']['order'] ) && false !== strpos( $saved['filters']['order'], '"wpfSortBy"' );
+
+		unset( $filterSettings['default_query'], $filterSettings['default_query_raw'], $filterSettings['default_query_sig'] );
+		$raw = isset( $_POST['wpf_dq'] ) ? (string) wp_unslash( $_POST['wpf_dq'] ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- verified against the HMAC below, then JSON-decoded.
+		$sig = isset( $_POST['wpf_dq_sig'] ) ? sanitize_text_field( wp_unslash( $_POST['wpf_dq_sig'] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Missing -- nonce checked by the caller.
+		if ( '' !== $raw && '' !== $sig && $isOn( 'third_party_prefilter' ) && hash_equals( WooBeWoo_PF_Woofilters::defaultQuerySig( $filterId, $raw ), $sig ) ) {
+			$defaultQuery = json_decode( $raw, true );
+			if ( is_array( $defaultQuery ) ) {
+				$filterSettings['default_query'] = $defaultQuery;
+			}
+		}
+
+		$this->savedPerPage = isset( $saved['count_product_shop'] ) ? (int) $saved['count_product_shop'] : 0;
+		if ( ! empty( $saved['filters']['order'] ) && is_string( $saved['filters']['order'] ) && preg_match_all( '/"f_per_page_list"\s*:\s*"([^"]*)"/', $saved['filters']['order'], $m ) ) {
+			foreach ( $m[1] as $list ) {
+				foreach ( explode( ',', $list ) as $n ) {
+					$this->savedPerPage = max( $this->savedPerPage, (int) $n );
+				}
+			}
+		}
+		return $filterSettings;
+	}
+
+	/**
+	 * 4.0.1: a page size from the request is kept within what the shop and the saved filter allow.
+	 *
+	 * @since 4.0.1
+	 */
+	private function safePerPage( $value ) {
+		$value   = (int) $value;
+		$default = function_exists( 'wc_get_default_products_per_row' ) ? (int) apply_filters( 'loop_shop_per_page', wc_get_default_products_per_row() * wc_get_default_product_rows_per_page() ) : (int) get_option( 'posts_per_page', 12 ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- WooCommerce hook.
+		if ( -1 === $value ) {
+			return -1 === $default ? -1 : max( 1, $default );
+		}
+		if ( $value < 1 ) {
+			return $default > 0 ? $default : 12;
+		}
+		return min( $value, max( 100, $default, (int) $this->savedPerPage ) );
+	}
+
 	public function createArgsForFilteringBySettings( $filtersDataBackend, $queryvars, $filterSettings, $generalSettings, $woocommerceSettings, $shortcodeAttr ) {
 		$queryvars['product_tag']   = isset( $queryvars['product_tag'] ) ? $queryvars['product_tag'] : false;
 		$queryvars['product_brand'] = isset( $queryvars['product_brand'] ) ? $queryvars['product_brand'] : false;
@@ -1188,7 +1278,11 @@ class WooBeWoo_PF_Woofilters_Controller extends WooBeWoo_PF_Controller {
 						break;
 					case 'wpfSortBy':
 						$sortBy = ( is_array( $setting['settings'] ) ) ? $setting['settings'][0] : $setting['settings'];
-						remove_all_filters( 'posts_clauses' );
+						// 4.0.1: other plugins' query clauses are dropped for the sort only when the saved filter has a Sort
+						// block or the sort came from WooCommerce's own dropdown, not for any request naming a sort.
+						if ( null === $this->savedHasSort || $this->savedHasSort || ! empty( $woocommerceSettings['woocommercefSortBy'] ) ) {
+							remove_all_filters( 'posts_clauses' );
+						}
 						switch ( $sortBy ) {
 							case 'title':
 								$args['orderby'] = 'title';
@@ -1418,6 +1512,11 @@ class WooBeWoo_PF_Woofilters_Controller extends WooBeWoo_PF_Controller {
 							->getModule( 'woofilters' )
 							->getModel( 'woofilters' )
 							->getCustomFieldFilterOptions( 'product' );
+
+						// 4.0.1: only the ACF product fields the custom field filter offers.
+						if ( ! isset( $customOptions[ $meta_key ] ) ) {
+							break;
+						}
 
 						$fieldtype = $customOptions[ $meta_key ]['type'] ?? '';
 

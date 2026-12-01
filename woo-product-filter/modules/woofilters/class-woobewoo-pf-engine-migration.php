@@ -26,6 +26,7 @@ class WooBeWoo_PF_Engine_Migration {
 	const OPT_LOG   = 'wpf_engine_migration_log';
 	const OPT_SNAP  = 'wpf_engine_migration_snap';
 	const OPT_AUTO  = 'wpf_engine_autoswitch_done';
+	const OPT_KEEP4 = 'wpf_engine_autoswitch_kept'; // 4.0.1: auto-switched filters the owner chose to keep on 4.0.
 	const AJAX      = 'woobewoo_pf_engine_migration';
 
 	/** The classic engine is removed in this version, on or after this date. */
@@ -50,6 +51,7 @@ class WooBeWoo_PF_Engine_Migration {
 	public static function boot() {
 		add_action( 'wp_ajax_' . self::AJAX, array( __CLASS__, 'ajax' ) );
 		add_action( 'admin_notices', array( __CLASS__, 'notice' ) );
+		add_action( 'admin_notices', array( __CLASS__, 'reviewNotice' ), 5 );
 		add_action( 'admin_init', array( __CLASS__, 'maybeAutoSwitch' ), 30 );
 	}
 
@@ -200,6 +202,69 @@ class WooBeWoo_PF_Engine_Migration {
 	}
 
 	/**
+	 * Blocks of a filter's settings: filters.order (JSON or array), or the filters array of older shapes.
+	 *
+	 * @since 4.0.1
+	 */
+	public static function blocksOf( $s ) {
+		$f = isset( $s['filters'] ) ? $s['filters'] : array();
+		if ( is_array( $f ) && array_key_exists( 'order', $f ) ) {
+			$f = $f['order'];
+		}
+		if ( is_string( $f ) ) {
+			$f = json_decode( $f, true );
+		}
+		return is_array( $f ) ? array_values( array_filter( $f, 'is_array' ) ) : array();
+	}
+
+	/**
+	 * Blocks the 4.0 engine drops or cannot draw as set up: a second block on the same facet (only the first is
+	 * shown), an attribute shown as a slider (drawn as a list), and parent terms in "Only these choices" of a tree
+	 * (their children are not shown).
+	 *
+	 * @since 4.0.1
+	 */
+	public static function unsupportedBlocks( $blocks ) {
+		$out = array();
+		if ( ! class_exists( 'WooBeWoo_PF_Engine' ) || ! class_exists( 'WooBeWoo_PF_Frontend4' ) ) {
+			return $out;
+		}
+		$taken = array();
+		foreach ( (array) $blocks as $i => $b ) {
+			$s = ( isset( $b['settings'] ) && is_array( $b['settings'] ) ) ? $b['settings'] : array();
+			if ( isset( $s['f_enable'] ) && in_array( $s['f_enable'], array( false, '', '0', 0 ), true ) ) {
+				continue;
+			}
+			$title = ( isset( $s['f_title'] ) && '' !== (string) $s['f_title'] ) ? (string) $s['f_title'] : ( isset( $b['id'] ) ? (string) $b['id'] : (string) $i );
+			$nb    = WooBeWoo_PF_Engine::normalize_block( $b );
+			if ( ! $nb ) {
+				continue;
+			}
+			$u = WooBeWoo_PF_Engine::unique_block( $nb, $taken );
+			if ( ! $u ) {
+				$out[] = array( 'key' => 'block', 'block' => (string) $i, 'label' => $title, 'note' => __( 'Another block already filters by the same thing; the 4.0 engine shows only the first one', 'woo-product-filter' ) );
+				continue;
+			}
+			$taken[ $u['key'] ] = $u;
+			if ( 'terms' === $u['kind'] && 'slider' === WooBeWoo_PF_Frontend4::display_type( $b, 'terms' ) ) {
+				$out[] = array( 'key' => 'f_frontend_type', 'block' => (string) $i, 'label' => $title, 'note' => __( 'A slider on an attribute is not available in the 4.0 engine; it shows as a list', 'woo-product-filter' ) );
+			}
+			if ( ! empty( $u['hierarchical'] ) && ! empty( $u['taxonomy'] ) && ! empty( $s['f_show_hierarchical'] ) ) {
+				$mlist = ! empty( $s['f_mlist[]'] ) ? $s['f_mlist[]'] : ( ! empty( $s['f_mlist'] ) ? $s['f_mlist'] : '' );
+				$ids   = array_filter( array_map( 'intval', explode( ',', is_array( $mlist ) ? implode( ',', $mlist ) : (string) $mlist ) ) );
+				foreach ( $ids as $tid ) {
+					$kids = get_term_children( $tid, $u['taxonomy'] );
+					if ( ! is_wp_error( $kids ) && ! empty( $kids ) ) {
+						$out[] = array( 'key' => 'f_mlist[]', 'block' => (string) $i, 'label' => $title, 'note' => __( '"Only these choices" holds parent terms; the 4.0 engine shows them without their children', 'woo-product-filter' ) );
+						break;
+					}
+				}
+			}
+		}
+		return $out;
+	}
+
+	/**
 	 * What switching one filter to 4.0 changes.
 	 *
 	 * @return array id, title, engine, mapped[], dropped[], css, js, addons[], placement, auto_ok, reasons[]
@@ -246,8 +311,9 @@ class WooBeWoo_PF_Engine_Migration {
 				$out['dropped'][] = array( 'key' => $key, 'label' => $label, 'note' => __( 'Not in the 4.0 engine', 'woo-product-filter' ) );
 			}
 		}
-		// Block level.
-		$blocks = isset( $s['filters'] ) && is_array( $s['filters'] ) ? $s['filters'] : array();
+		// Block level. 4.0.1: saved filters keep their blocks as JSON in filters.order; reading the filters array itself
+		// meant no block was ever checked.
+		$blocks = self::blocksOf( $s );
 		foreach ( $blocks as $bkey => $b ) {
 			if ( ! is_array( $b ) || empty( $b['settings'] ) || ! is_array( $b['settings'] ) ) {
 				continue;
@@ -258,7 +324,9 @@ class WooBeWoo_PF_Engine_Migration {
 				if ( ! array_key_exists( $root, $b['settings'] ) ) {
 					continue;
 				}
-				if ( ! empty( $def['blocks'] ) && is_array( $def['blocks'] ) && ! empty( $b['settings']['f_name'] ) && ! in_array( $b['settings']['f_name'], $def['blocks'], true ) ) {
+				// 4.0.1: the rule's block list holds block types (wpfCategory …); f_name is the block's display name.
+				$btype = isset( $b['id'] ) ? (string) $b['id'] : '';
+				if ( ! empty( $def['blocks'] ) && is_array( $def['blocks'] ) && '' !== $btype && ! in_array( $btype, $def['blocks'], true ) ) {
 					continue;
 				}
 				$used  = self::inUse( $def, $b['settings'][ $root ], isset( $idx['defaults'][ $root ] ) ? $idx['defaults'][ $root ] : null );
@@ -282,6 +350,10 @@ class WooBeWoo_PF_Engine_Migration {
 					$out['dropped'][] = array( 'key' => $root, 'block' => (string) $bkey, 'label' => $label, 'note' => __( 'Not in the 4.0 engine', 'woo-product-filter' ) );
 				}
 			}
+		}
+		// 4.0.1: blocks the 4.0 engine drops or cannot draw as set up.
+		foreach ( self::unsupportedBlocks( $blocks ) as $u ) {
+			$out['dropped'][] = $u;
 		}
 		if ( ! function_exists( 'is_plugin_active' ) ) {
 			require_once ABSPATH . 'wp-admin/includes/plugin.php';
@@ -496,7 +568,11 @@ class WooBeWoo_PF_Engine_Migration {
 	}
 
 	public static function autoSwitch() {
-		if ( ! class_exists( 'WooBeWoo_PF_Frontend4' ) || ! apply_filters( 'woobewoo_pf_engine_autoswitch', true ) ) {
+		// Off by default (4.0.0 release): the full 248 URL regression showed that even a filter with default settings answers
+		// some classic links differently on 4.0 (category words, backorder = in stock, price bounds, sort ties, comma = AND
+		// links). The owner switches from the Filters screen, with the preview; `woobewoo_pf_engine_autoswitch` turns the
+		// automatic switch back on.
+		if ( ! class_exists( 'WooBeWoo_PF_Frontend4' ) || ! apply_filters( 'woobewoo_pf_engine_autoswitch', false ) ) {
 			return array();
 		}
 		$done = array();
@@ -567,6 +643,124 @@ class WooBeWoo_PF_Engine_Migration {
 		return $out;
 	}
 
+	/**
+	 * 4.0.1: filters 4.0.0 switched to the 4.0 engine on its own (mode "auto", classic copy kept) whose classic version
+	 * uses something the 4.0 engine drops or shows differently. 4.0.0's check never read the blocks, so these were
+	 * switched although they lose blocks or settings. Each row: id, title, when, items (plain words).
+	 *
+	 * @since 4.0.1
+	 */
+	public static function autoSwitchedToReview() {
+		static $rows = null;
+		if ( null !== $rows ) {
+			return $rows;
+		}
+		$rows = array();
+		$keep = array_map( 'intval', (array) get_option( self::OPT_KEEP4, array() ) );
+		foreach ( self::switchedFilters() as $f ) {
+			$snap = $f['snap'];
+			if ( empty( $snap['mode'] ) || 'auto' !== $snap['mode'] || in_array( (int) $f['id'], $keep, true ) ) {
+				continue;
+			}
+			$cacheKey = 'wpf_engine_review_' . (int) $f['id'] . '_' . md5( (string) $snap['when'] . WPF_VERSION );
+			$items    = get_transient( $cacheKey );
+			if ( ! is_array( $items ) ) {
+				$classic = function_exists( 'woobewoo_pf_decode_settings' ) ? woobewoo_pf_decode_settings( $snap['raw'] ) : maybe_unserialize( $snap['raw'] );
+				$a       = self::analyze( array( 'id' => (int) $f['id'], 'title' => (string) $f['title'], 'settings' => is_array( $classic ) ? $classic : array() ) );
+				$items   = array();
+				foreach ( $a['dropped'] as $d ) {
+					$items[] = $d['label'] . ': ' . $d['note'];
+				}
+				foreach ( $a['mapped'] as $m ) {
+					if ( ! empty( $m['changed'] ) ) {
+						$items[] = $m['label'] . ': ' . $m['note'];
+					}
+				}
+				if ( $a['css'] || $a['js'] ) {
+					$items[] = __( 'Custom CSS / JavaScript written for the classic markup', 'woo-product-filter' );
+				}
+				set_transient( $cacheKey, $items, DAY_IN_SECONDS );
+			}
+			if ( $items ) {
+				$rows[] = array( 'id' => (int) $f['id'], 'title' => (string) $f['title'], 'when' => (string) $snap['when'], 'items' => $items );
+			}
+		}
+		return $rows;
+	}
+
+	/**
+	 * 4.0.1: on the Dashboard, Plugins and Product Filter screens, list the filters 4.0.0 switched on its own that work
+	 * differently now, with "Switch back to Classic" (restores the copy taken before the switch) and "Keep 4.0".
+	 *
+	 * @since 4.0.1
+	 */
+	public static function reviewNotice() {
+		if ( ! current_user_can( 'manage_woocommerce' ) || ! function_exists( 'get_current_screen' ) ) {
+			return;
+		}
+		$screen = get_current_screen();
+		$sid    = $screen ? (string) $screen->id : '';
+		if ( ! in_array( $sid, array( 'dashboard', 'plugins' ), true ) && false === strpos( $sid, 'wpf-' ) ) {
+			return;
+		}
+		$rows = self::autoSwitchedToReview();
+		if ( ! $rows ) {
+			return;
+		}
+		echo '<div class="notice notice-warning wpf-engine-review" data-ajax="' . esc_url( admin_url( 'admin-ajax.php' ) ) . '" data-nonce="' . esc_attr( wp_create_nonce( self::AJAX ) ) . '">';
+		/* translators: %d: number of filters */
+		echo '<p><strong>' . esc_html( sprintf( _n( 'Product Filter: %d filter was switched to the new 4.0 engine automatically and now works differently.', 'Product Filter: %d filters were switched to the new 4.0 engine automatically and now work differently.', count( $rows ), 'woo-product-filter' ), count( $rows ) ) ) . '</strong> ';
+		echo esc_html__( 'Version 4.0.0 switched them on update. You can put each one back on the classic engine exactly as it was before the update; changes you made since then stay in its History.', 'woo-product-filter' ) . '</p>';
+		echo '<ul class="wpf-engine-review__list">';
+		foreach ( $rows as $r ) {
+			echo '<li data-id="' . (int) $r['id'] . '"><strong>' . esc_html( $r['title'] ) . '</strong> <span class="wpf-engine-what">';
+			/* translators: %s: date */
+			echo esc_html( sprintf( __( 'switched on %s', 'woo-product-filter' ), date_i18n( get_option( 'date_format' ), strtotime( $r['when'] . ' UTC' ) ) ) ) . '</span><ul>';
+			foreach ( array_slice( $r['items'], 0, 6 ) as $it ) {
+				echo '<li>' . esc_html( $it ) . '</li>';
+			}
+			if ( count( $r['items'] ) > 6 ) {
+				/* translators: %d: number of more items */
+				echo '<li>' . esc_html( sprintf( __( 'and %d more', 'woo-product-filter' ), count( $r['items'] ) - 6 ) ) . '</li>';
+			}
+			echo '</ul><button type="button" class="button button-small button-primary" data-act="revert">' . esc_html__( 'Switch back to Classic', 'woo-product-filter' ) . '</button> ';
+			echo '<button type="button" class="button button-small" data-act="keep4">' . esc_html__( 'Keep 4.0', 'woo-product-filter' ) . '</button></li>';
+		}
+		echo '</ul>';
+		if ( count( $rows ) > 1 ) {
+			echo '<p><button type="button" class="button" data-act="revert-all">' . esc_html__( 'Switch all back to Classic', 'woo-product-filter' ) . '</button></p>';
+		}
+		echo '</div>';
+		?>
+		<style>.wpf-engine-review__list{margin:0 0 8px 1em}.wpf-engine-review__list>li{margin-bottom:10px}.wpf-engine-review__list ul{list-style:disc;margin:2px 0 6px 1.5em}.wpf-engine-review .wpf-engine-what{color:#50575e}</style>
+		<script>
+		(function(){
+			var box=document.querySelector('.wpf-engine-review');if(!box){return;}
+			function send(op,id){var fd=new FormData();fd.append('action',<?php echo wp_json_encode( self::AJAX ); ?>);fd.append('_wpnonce',box.getAttribute('data-nonce'));fd.append('op',op);fd.append('id',id);return fetch(box.getAttribute('data-ajax'),{method:'POST',credentials:'same-origin',body:fd}).then(function(r){return r.json();});}
+			box.addEventListener('click',function(e){
+				var b=e.target.closest('button[data-act]');if(!b){return;}
+				var act=b.getAttribute('data-act');
+				if(act==='revert-all'){
+					if(!window.confirm(<?php echo wp_json_encode( __( 'Put every filter listed here back on the classic engine, as it was before the update?', 'woo-product-filter' ) ); ?>)){return;}
+					b.disabled=true;
+					var ids=[].map.call(box.querySelectorAll('li[data-id]'),function(li){return li.getAttribute('data-id');});
+					ids.reduce(function(p,id){return p.then(function(){return send('revert',id);});},Promise.resolve()).then(function(){window.location.reload();});
+					return;
+				}
+				var li=b.closest('li[data-id]'),id=li.getAttribute('data-id');
+				if(act==='revert'&&!window.confirm(<?php echo wp_json_encode( __( 'Put this filter back on the classic engine, as it was before the update?', 'woo-product-filter' ) ); ?>)){return;}
+				b.disabled=true;
+				send(act,id).then(function(r){
+					if(!r||!r.success){alert((r&&r.data&&r.data.message)||'Error');b.disabled=false;return;}
+					li.parentNode.removeChild(li);
+					if(!box.querySelector('li[data-id]')){box.parentNode.removeChild(box);}
+				}).catch(function(){b.disabled=false;});
+			});
+		})();
+		</script>
+		<?php
+	}
+
 	public static function endText() {
 		/* translators: 1: plugin version, 2: date */
 		return sprintf( __( 'The classic engine is removed in Product Filter %1$s (%2$s). Until then every filter still on it keeps working as it does today.', 'woo-product-filter' ), self::CLASSIC_END_VERSION, date_i18n( get_option( 'date_format' ), strtotime( self::CLASSIC_END_DATE ) ) );
@@ -593,7 +787,7 @@ class WooBeWoo_PF_Engine_Migration {
 		$nonce = wp_create_nonce( self::AJAX );
 		echo '<div class="notice notice-info wpf-engine-notice" data-ajax="' . esc_url( admin_url( 'admin-ajax.php' ) ) . '" data-nonce="' . esc_attr( $nonce ) . '">';
 		if ( $auto ) {
-			echo '<p><strong>' . esc_html( sprintf( _n( '%d filter now runs the 4.0 engine.', '%d filters now run the 4.0 engine.', count( (array) $auto ), 'woo-product-filter' ), count( (array) $auto ) ) ) . '</strong> ' . esc_html__( 'Nothing changed in how they look or filter: they used no classic-only setting and no custom code. Each one has a "Switch back" link below for one release.', 'woo-product-filter' ) . '</p>';
+			echo '<p><strong>' . esc_html( sprintf( _n( '%d filter now runs the 4.0 engine.', '%d filters now run the 4.0 engine.', count( (array) $auto ), 'woo-product-filter' ), count( (array) $auto ) ) ) . '</strong> ' . esc_html__( 'They were switched automatically on update. Each one has a "Switch back" link below for one release.', 'woo-product-filter' ) . '</p>';
 			delete_transient( 'wpf_engine_autoswitch_notice' );
 		}
 		if ( $classic ) {
@@ -630,6 +824,8 @@ class WooBeWoo_PF_Engine_Migration {
 			}
 			echo '</ul>';
 		}
+		$reviewIds = array_map( 'intval', wp_list_pluck( self::autoSwitchedToReview(), 'id' ) );
+		$switched  = array_values( array_filter( $switched, function ( $f ) use ( $reviewIds ) { return ! in_array( (int) $f['id'], $reviewIds, true ); } ) );
 		if ( $switched ) {
 			echo '<p>' . esc_html__( 'Switched to 4.0, classic copy kept:', 'woo-product-filter' ) . ' ';
 			$links = array();
@@ -706,6 +902,14 @@ class WooBeWoo_PF_Engine_Migration {
 						'row'       => $row ? array( 'len' => strlen( (string) $row['setting_data'] ), 'head' => substr( (string) $row['setting_data'], 0, 400 ), 'engine' => WooBeWoo_PF_Frontend4::engine_of( (int) $id, woobewoo_pf_decode_settings( $row['setting_data'] ) ), 'keys' => count( (array) ( woobewoo_pf_decode_settings( $row['setting_data'] )['settings'] ?? array() ) ) ) : null,
 					)
 				);
+				break;
+			case 'keep4':
+				$keep = array_map( 'intval', (array) get_option( self::OPT_KEEP4, array() ) );
+				if ( $id && ! in_array( $id, $keep, true ) ) {
+					$keep[] = $id;
+					update_option( self::OPT_KEEP4, $keep, false );
+				}
+				wp_send_json_success( array( 'ok' => true ) );
 				break;
 			case 'revert':
 				$r = self::revert( $id );
