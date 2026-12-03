@@ -19,19 +19,13 @@ class WooBeWoo_PF_Meta_Controller extends WooBeWoo_PF_Controller {
 	 * @version 3.3.0
 	 */
 	public function woobewoo_pf_do_meta_indexing_free() {
-		// 4.0.1: the same nonce as every other admin action; the URL printed on the Settings screen carries it.
-		return $this->woobewoo_pf_do_meta_indexing( true );
-	}
-
-	/**
-	 * woobewoo_pf_do_meta_indexing.
-	 *
-	 * @version 3.4.0
-	 */
-	public function woobewoo_pf_do_meta_indexing( $realAjax = true ) {
-		if ( $realAjax ) {
-			WooBeWoo_PF_Req::verifyRequest();
-		} elseif ( ! current_user_can( 'manage_options' ) ) {
+		// 4.0.2: the URL printed on the Settings screen carries a nonce of its own (not the master admin nonce), and
+		// the request still needs the admin capability.
+		$nonce = isset( $_REQUEST['wpfNonce'] ) ? sanitize_text_field( wp_unslash( $_REQUEST['wpfNonce'] ) ) : '';
+		if ( ! wp_verify_nonce( $nonce, 'wpf_cron_indexing' ) ) {
+			wp_send_json_error( array( 'message' => __( 'Security check failed.', 'woo-product-filter' ) ), 403 );
+		}
+		if ( ! current_user_can( 'manage_options' ) ) {
 			wp_send_json_error(
 				array(
 					'message' => __( 'Sorry, you are not allowed to perform this action.', 'woo-product-filter' ),
@@ -39,7 +33,27 @@ class WooBeWoo_PF_Meta_Controller extends WooBeWoo_PF_Controller {
 				403
 			);
 		}
+		return $this->runMetaIndexing();
+	}
 
+	/**
+	 * woobewoo_pf_do_meta_indexing.
+	 *
+	 * @version 3.4.0
+	 */
+	public function woobewoo_pf_do_meta_indexing() {
+		// Always the master nonce here: WordPress calls wp_ajax_* handlers with an empty string argument, so a
+		// "$realAjax = true" parameter arrived as '' and skipped the nonce check.
+		WooBeWoo_PF_Req::verifyRequest();
+		return $this->runMetaIndexing();
+	}
+
+	/**
+	 * The indexing itself, after the caller checked its nonce and the capability. Not a route (protected).
+	 *
+	 * @since 4.0.2
+	 */
+	protected function runMetaIndexing() {
 		$res = new WooBeWoo_PF_Response();
 
 		if ( WooBeWoo_PF_Req::getVar( 'inCron' ) ) {

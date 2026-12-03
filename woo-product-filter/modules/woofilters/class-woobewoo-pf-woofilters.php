@@ -1458,6 +1458,11 @@ class WooBeWoo_PF_Woofilters extends WooBeWoo_PF_Module {
 				continue;
 			}
 			$CustomOptions = WooBeWoo_PF_Frame::_()->getModule( 'woofilters' )->getModel( 'woofilters' )->getCustomFieldFilterOptions( 'product' );
+			// 4.0.2: only the ACF product fields the custom field filter offers (the rule the classic AJAX applies since
+			// 4.0.1); before, any "pc_<meta key>" in the address searched that product meta key with LIKE.
+			if ( ! is_array( $CustomOptions ) || ! isset( $CustomOptions[ $meta_key ] ) ) {
+				continue;
+			}
 			$clauses       = array();
 			$fieldtype     = $CustomOptions[ $meta_key ]['type'] ?? '';
 			foreach ( $values as $single_value ) {
@@ -3335,7 +3340,8 @@ class WooBeWoo_PF_Woofilters extends WooBeWoo_PF_Module {
 			$user   = wp_get_current_user();
 			$userId = $user ? $user->ID : 0;
 			if ( $userId ) {
-				$groupId = get_user_meta( $userId, 'wcb2b_group', true );
+				// 4.0.2: the B2B group is a post id; the value is placed in an SQL literal below.
+				$groupId = absint( get_user_meta( $userId, 'wcb2b_group', true ) );
 				if ( ! empty( $groupId ) ) {
 					$metaKeyId = $this->getMetaKeyId( 'wcb2b_product_group_prices' );
 					if ( $metaKeyId ) {
@@ -3669,7 +3675,7 @@ class WooBeWoo_PF_Woofilters extends WooBeWoo_PF_Module {
 		}
 		if (
 			taxonomy_exists( $taxonomy ) ||
-			preg_match( '/^[A-Za-z0-9_.%\-]{1,200}$/', $taxonomy )
+			preg_match( '/^[A-Za-z0-9_%\-]{1,200}$/', $taxonomy ) // 4.0.2: no "." (a regular expression wildcard)
 		) {
 			return $taxonomy;
 		}
@@ -3842,26 +3848,27 @@ class WooBeWoo_PF_Woofilters extends WooBeWoo_PF_Module {
 			if ( empty( $differentLogic ) || ( isset( $differentLogic[ $index ] ) && $differentLogic[ $index ] === $taxonomy ) ) {
 
 				switch ( $taxonomy ) {
+					// 4.0.2: every name is quoted into the pattern; the category and brand wildcards cross only name characters.
 					case 'product_cat':
-						$blocks[ $taxonomy ][] = 'wpf_filter_cat.*?_' . $index;
+						$blocks[ $taxonomy ][] = 'wpf_filter_cat[A-Za-z0-9_]*?_' . preg_quote( (string) $index, '/' );
 						break;
 
 					case 'product_tag':
-						$blocks[ $taxonomy ][] = 'product_tag_' . $index;
+						$blocks[ $taxonomy ][] = 'product_tag_' . preg_quote( (string) $index, '/' );
 						break;
 
 					case 'pwb-brand':
-						$blocks[ $taxonomy ][] = 'wpf_filter_pwb.*?_' . $index;
+						$blocks[ $taxonomy ][] = 'wpf_filter_pwb[A-Za-z0-9_]*?_' . preg_quote( (string) $index, '/' );
 						break;
 
 					default:
 						if ( 0 === strpos( $taxonomy, 'flocal-' ) || 0 === strpos( $taxonomy, 'fmeta-' ) || 0 === strpos( $taxonomy, 'acf-' ) ) {
-							$blocks[ $taxonomy ][] = $taxonomy;
-							$blocks[ $taxonomy ][] = $taxonomy . '_' . $index;
+							$blocks[ $taxonomy ][] = preg_quote( $taxonomy, '/' );
+							$blocks[ $taxonomy ][] = preg_quote( $taxonomy . '_' . $index, '/' );
 						} else {
-							$pattern               = 'wpf_filter_' . preg_replace( '/^pa_/', '', $taxonomy );
+							$pattern               = preg_quote( 'wpf_filter_' . preg_replace( '/^pa_/', '', $taxonomy ), '/' );
 							$blocks[ $taxonomy ][] = $pattern;
-							$blocks[ $taxonomy ][] = $pattern . '_' . $index;
+							$blocks[ $taxonomy ][] = $pattern . preg_quote( '_' . $index, '/' );
 						}
 
 						break;
@@ -3881,6 +3888,11 @@ class WooBeWoo_PF_Woofilters extends WooBeWoo_PF_Module {
 		if ( ! empty( $blocks ) ) {
 
 			foreach ( $urlQuery as $param => $value ) {
+				// 4.0.2: a parameter name becomes part of a temporary table name; only letters (any script), digits, "_",
+				// "-" and "%" are taken (parse_str() decodes "%60" and the like into the name).
+				if ( ! preg_match( '/^[\p{L}\p{N}_%\-]+$/u', (string) $param ) ) {
+					continue;
+				}
 
 				foreach ( $blocks as $taxanomy => $patterns ) {
 
@@ -3905,11 +3917,16 @@ class WooBeWoo_PF_Woofilters extends WooBeWoo_PF_Module {
 	 * @version 3.4.7
 	 */
 	public function createTemporaryTable( $table, $sql, $postfix = '' ) {
-		if ( '' !== $postfix ) {
-			$table .= '_' . str_replace( '-', '_', trim( $postfix ) );
+		$table = (string) $table;
+		$raw   = $table;
+		if ( '' !== (string) $postfix ) {
+			$raw   .= '_' . trim( (string) $postfix );
+			$table .= '_' . WooBeWoo_PF_Db::sanitizeIdentifier( str_replace( '-', '_', trim( (string) $postfix ) ) );
 		}
 
-		$resultTable = WooBeWoo_PF_Db::sanitizeIdentifier( $table );
+		// 4.0.2: only this identifier ever reaches SQL (DROP, CREATE and the name callers query). Before, DROP and CREATE
+		// used the raw name, which carries a URL parameter name from the request (the postfix).
+		$resultTable = self::tempTableIdentifier( $table, $raw );
 		if ( '' === $resultTable ) {
 			return false;
 		}
@@ -3956,17 +3973,36 @@ class WooBeWoo_PF_Woofilters extends WooBeWoo_PF_Module {
 			WooBeWoo_PF_Db::query( 'SET SESSION sql_require_primary_key=0' );
 		}
 
-		if ( ! WooBeWoo_PF_Db::query( "DROP TEMPORARY TABLE IF EXISTS `{$table}`" ) ) {
+		if ( ! WooBeWoo_PF_Db::query( "DROP TEMPORARY TABLE IF EXISTS `{$resultTable}`" ) ) {
 			return false;
 		}
 
-		if ( WooBeWoo_PF_Db::query( "CREATE TEMPORARY TABLE IF NOT EXISTS `{$table}` (index my_pkey (id)) AS {$sql}", true ) === false ) {
-			$resultTable = '(' . $sql . ')';
+		$created = $resultTable;
+		if ( WooBeWoo_PF_Db::query( "CREATE TEMPORARY TABLE IF NOT EXISTS `{$created}` (index my_pkey (id)) AS {$sql}", true ) === false ) {
+			$created = '(' . $sql . ')';
 		}
 
-		$this->tempTables[ $table ] = $resultTable;
+		$this->tempTables[ $table ] = $created;
 
-		return $resultTable;
+		return $created;
+	}
+
+	/**
+	 * A temporary table name made of [A-Za-z0-9_] only, at most 64 characters. When cleaning changed the name (a
+	 * non-Latin or unusual parameter name), a short hash of the original keeps two different names apart.
+	 *
+	 * @since 4.0.2
+	 */
+	public static function tempTableIdentifier( $table, $raw = '' ) {
+		$safe = WooBeWoo_PF_Db::sanitizeIdentifier( $table );
+		if ( '' === $safe ) {
+			return '';
+		}
+		$raw = '' === (string) $raw ? (string) $table : (string) $raw;
+		if ( $safe !== $raw || strlen( $safe ) > 64 ) {
+			$safe = substr( $safe, 0, 55 ) . '_' . substr( md5( $raw ), 0, 8 );
+		}
+		return $safe;
 	}
 
 	/**
@@ -4071,7 +4107,10 @@ class WooBeWoo_PF_Woofilters extends WooBeWoo_PF_Module {
 					// a tag) decides, so without this the shop showed the counts cached for a tag page.
 					'page'     => $ajax ? '' : ( isset( $_SERVER['REQUEST_URI'] ) ? (string) strtok( sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ) ), '?' ) : '' ),
 					'object'   => $ajax ? 0 : get_queried_object_id(),
-					'role'     => is_user_logged_in() ? 'user' : 'guest',
+					// 4.0.2: per account, not per "logged in": a page load runs the main query as the viewer, which
+					// includes private products for a shop manager (and own private products for anyone), so one user's
+					// counts must not be served to another.
+					'role'     => is_user_logged_in() ? 'user-' . get_current_user_id() : 'guest',
 					'lang'     => determine_locale(),
 					'currency' => function_exists( 'get_woocommerce_currency' ) ? get_woocommerce_currency() : '',
 				)

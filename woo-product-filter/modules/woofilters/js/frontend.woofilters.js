@@ -12,6 +12,10 @@
  * @version 3.4.6
  * @since   3.1.8
  */
+function wpfEscHtml(s) {
+	// 4.0.2: text taken from a data attribute goes back into markup as text.
+	return String(s === undefined || s === null ? '' : s).replace(/[&<>"']/g, function (c) { return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]; });
+}
 function wpfIsThriveEditor() {
 	// Match Thrive's query parameter names only (not domains, paths or parameter values).
 	var query = window.location.search.replace( /^\?/, '' ).split( '&' );
@@ -536,7 +540,7 @@ function wpfIsThriveEditor() {
 			loaderEnable  = Number(settings.settings.filter_loader_icon_onload_enable),
 			isButton = ( mainWrapper.find('.wpfFilterButton').length > 0 ),
 			isCheckbox = _this.attr('type') == 'checkbox',
-			redirectLink = isCheckbox ? _this.closest('li' ).attr('data-link') : _this.find('option:selected').attr('data-link');
+			redirectLink = _thisObj.safeLink(isCheckbox ? _this.closest('li' ).attr('data-link') : _this.find('option:selected').attr('data-link'));
 
 		if (typeof redirectLink !== 'undefined' && isCheckbox) {
 			var filter = _this.closest('.wpfFilterWrapper');
@@ -1381,6 +1385,21 @@ function wpfIsThriveEditor() {
 	 *
 	 * @version 3.3.0
 	 */
+	/**
+	 * 4.0.2: a link read from the markup (data-link, the redirect page) is followed only when it is an http(s) or a
+	 * same-site address; anything else (javascript:, data:, ...) is ignored.
+	 */
+	WpfFrontendPage.prototype.safeLink = (function (link) {
+		if (typeof link !== 'string') {
+			return undefined;
+		}
+		var t = link.replace(/^[\s\u0000-\u001f]+/, '');
+		if (/^(https?:)?\/\//i.test(t) || /^[\/?#.]/.test(t) || /^[a-z0-9][a-z0-9.-]*\//i.test(t)) {
+			return t;
+		}
+		return undefined;
+	});
+
 	WpfFrontendPage.prototype.filtering = (function ($filterWrapper, clearAll, redirectLink, onlyRecalcFilter) {
 		var _thisObj = this.$obj;
 		_thisObj.chageRangeFieldWidth();
@@ -1677,7 +1696,10 @@ function wpfIsThriveEditor() {
 						var requestData =_thisObj.getAjaxRequestData($filtersDataBackend, $queryVars, $filterSettings, $generalSettings, $shortcodeAttr, $woocommerceSettings);
 						wpfDoActionsAfterLoad(_thisObj.filteringId, -1, requestData);
 					}
-					var redLink = (redirectTerm ? redirectLink : $filterWrapper.data('redirect-page-url'));
+					var redLink = _thisObj.safeLink(redirectTerm ? redirectLink : $filterWrapper.data('redirect-page-url'));
+					if (typeof redLink === 'undefined') {
+						return;
+					}
 					jQuery(location).attr('href', redLink + (redLink.indexOf('?') == -1 ? '?' : '&') + queryString + '&redirect');
 				}
 			} else {
@@ -2217,13 +2239,13 @@ function wpfIsThriveEditor() {
 				var html = '';
 				if(jQuery('.wpfSlugWrapper').length > 0){
 					if( !jQuery('.wpfSlugWrapper .wpfSlug[data-slug="'+$slug+'"]').length > 0 ) {
-						html += '<div class="wpfSlug" data-slug="'+$slug+'" data-get-attribute="'+$getAttr+'" data-filter-type="'+$filterType+'"><div class="wpfSlugTitle">'+$label+'</div><div class="wpfSlugDelete">x</div></div>';
+						html += '<div class="wpfSlug" data-slug="'+wpfEscHtml($slug)+'" data-get-attribute="'+wpfEscHtml($getAttr)+'" data-filter-type="'+wpfEscHtml($filterType)+'"><div class="wpfSlugTitle">'+wpfEscHtml($label)+'</div><div class="wpfSlugDelete">x</div></div>';
 						jQuery('.wpfSlugWrapper').append(html);
 					}
 				}else{
 					if( !jQuery('.wpfSlugWrapper .wpfSlug[data-slug="'+$slug+'"]').length > 0 ) {
 						html += '<div class="wpfSlugWrapper">';
-						html += '<div class="wpfSlug" data-slug="'+$slug+'" data-get-attribute="'+$getAttr+'" data-filter-type="'+$filterType+'"><div class="wpfSlugTitle">'+$label+'</div><div class="wpfSlugDelete">x</div></div>';
+						html += '<div class="wpfSlug" data-slug="'+wpfEscHtml($slug)+'" data-get-attribute="'+wpfEscHtml($getAttr)+'" data-filter-type="'+wpfEscHtml($filterType)+'"><div class="wpfSlugTitle">'+wpfEscHtml($label)+'</div><div class="wpfSlugDelete">x</div></div>';
 						html += '</div>';
 						jQuery('.storefront-sorting').append(html);
 					}
@@ -2525,7 +2547,7 @@ function wpfIsThriveEditor() {
 						_thisObj.setAjaxJScript(existsTermsJS);
 					}
 					if ($wrapperSettings.no_redirect_by_no_products === '1' && pageBlock.length > 0) {
-						block = jQuery('<div><div class="wpfNoProducts">' + $wrapperSettings.text_no_products + '</div></div>');
+						block = jQuery('<div><div class="wpfNoProducts">' + wpfEscHtml($wrapperSettings.text_no_products) + '</div></div>');
 						noProducts = true;
 					} else {
 						_thisObj.filterLoadTypes[_thisObj.currentLoadId] = 'reload';
@@ -3229,7 +3251,8 @@ function wpfIsThriveEditor() {
 				var logic = $filter.attr('data-query-logic') || 'or';
 				var joinDelim = (logic === 'and') ? ',' : '|';
 				frontendOptions[getParams] = options.join(joinDelim);
-				selectedOptions['list'] = [label];
+				// 4.0.2: the list is written into the selected-values bar as markup; the label is text.
+				selectedOptions['list'] = [wpfEscHtml(label)];
 				statistics = [label];
 			}
 		} else { // checkbox
@@ -3238,7 +3261,7 @@ function wpfIsThriveEditor() {
 				var label = jQuery(this).closest('label').text().trim();
 
 				options.push(value);
-				selectedOptions['list'].push(label);
+				selectedOptions['list'].push(wpfEscHtml(label));
 				statistics.push(label);
 			});
 
@@ -3781,7 +3804,8 @@ function wpfIsThriveEditor() {
 	});
 
 	WpfFrontendPage.prototype.fixSelector = (function(selector, defaultSelector) {
-		if (typeof selector == 'undefined' || selector === '') {
+		// 4.0.2: a selector from the settings is passed to jQuery(); one that holds markup would create elements.
+		if (typeof selector != 'string' || selector === '' || selector.indexOf('<') !== -1) {
 			return typeof defaultSelector == 'undefined' ? '' : defaultSelector;
 		}
 		return (selector.search(/\.|#/) === -1) ? '.' + selector.replace(/(\s+)(\w+)/g, ' .$2')	: selector ;
@@ -4223,11 +4247,11 @@ function wpfChangeFiltersCount (wpfExistTerms, synchroFilterId) {
 	jQuery(curFilter).find(".wpfShowCount").find(".wpfCount").html("(0)");
 	jQuery(curFilter).find(".wpfShowCount select:not([multiple]) option[data-count]").each(function(){
 		var attr = jQuery(this).attr("data-term-name");
-		jQuery(this).attr('data-count', 0).html(attr+" (0)");
+		jQuery(this).attr('data-count', 0).text(attr+" (0)");
 	});
 	jQuery(curFilter).find(".wpfShowCount select[multiple]").find("option").each(function(){
 		attr = jQuery(this).attr("data-term-name");
-		jQuery(this).attr('data-count', 0).html(attr+" (0)");
+		jQuery(this).attr('data-count', 0).text(attr+" (0)");
 	});
 
 	jQuery(curFilter).find(".wpfShowCount").each(function(filterCounter){
@@ -4296,12 +4320,12 @@ function changeCount(taxonomy, index, value, curFilter) {
 				var tooltipstered = el.siblings('.tooltipstered');
 				if (tooltipstered.length) {
 					attrname = tooltipstered.attr('data-term-name');
-					tooltipstered.tooltipster('content', '' + attrname + ' (' + value + ')');
+					tooltipstered.tooltipster('content', jQuery('<span></span>').text('' + attrname + ' (' + value + ')'));
 					if (tooltipstered.attr('data-show-count')) tooltipstered.text(value);
 				} else if (attrname !== undefined) {
-					el.html('' + attrname + ' (' + value + ')');
+					el.text('' + attrname + ' (' + value + ')');
 				} else {
-					el.html('' + index + ' (' + value + ')');
+					el.text('' + index + ' (' + value + ')');
 				}
 			}
 			if (el.is('option')) {

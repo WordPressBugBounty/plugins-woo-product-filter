@@ -789,6 +789,10 @@ class WooBeWoo_PF_Woofilters_View extends WooBeWoo_PF_View {
 		$clearButtonWord        = ( $showCleanButton && ! empty( $filterSettings['settings']['show_clean_button_word'] ) ) ?
 			woobewoo_pf_translate_string( $filterSettings['settings']['show_clean_button_word'] ) :
 			esc_html__( 'Clear', 'woo-product-filter' );
+		// 4.0.2: a filter saved by the 4.0 builder has no key until the switch is touched; the builder shows it on.
+		if ( ! isset( $filterSettings['settings']['enable_ajax'] ) ) {
+			$filterSettings['settings']['enable_ajax'] = '1';
+		}
 		$enableAjax             = ( ! empty( $filterSettings['settings']['enable_ajax'] ) ) ? $filterSettings['settings']['enable_ajax'] : 0;
 		$forceShowCurrentFilter = ( isset( $filterSettings['settings']['force_show_current'] ) ) ? $filterSettings['settings']['force_show_current'] : 0;
 
@@ -874,9 +878,16 @@ class WooBeWoo_PF_Woofilters_View extends WooBeWoo_PF_View {
 				}
 			}
 		}
-		$querySettingsStr = htmlentities( WooBeWoo_PF_Utils::jsonEncode( $querySettings ), ENT_COMPAT );
+		// 4.0.2: '[' and ']' are written as entities in the JSON attributes. They carry request values (the search
+		// term in the prefilter, the current path) and the block output is passed through do_shortcode() again
+		// (widget_block_content, the_content). The browser decodes them back for the script.
+		$jsonAttrBrackets = array(
+			'[' => '&#91;',
+			']' => '&#93;',
+		);
+		$querySettingsStr = strtr( htmlentities( WooBeWoo_PF_Utils::jsonEncode( $querySettings ), ENT_COMPAT ), $jsonAttrBrackets );
 		unset( $filterSettings['settings']['styles'] );
-		$filterSettings = htmlentities( WooBeWoo_PF_Utils::jsonEncode( $filterSettings ), ENT_COMPAT );
+		$filterSettings = strtr( htmlentities( WooBeWoo_PF_Utils::jsonEncode( $filterSettings ), ENT_COMPAT ), $jsonAttrBrackets );
 		$noWooPageData  = '';
 		if ( $noWooPage ) {
 			$noWooPageData = 'data-nowoo="true"';
@@ -904,7 +915,7 @@ class WooBeWoo_PF_Woofilters_View extends WooBeWoo_PF_View {
 				'" data-filter="' . explode( '_', $viewId )[0] .
 				( $forceShowCurrentFilter ? '" data-force="' . $forceShowCurrentFilter : '' ) .
 				'" data-settings="' . $querySettingsStr .
-				'" data-default-query="' . ( '' === $defaultQueryJs ? '' : htmlentities( $defaultQueryJs, ENT_COMPAT ) ) .
+				'" data-default-query="' . ( '' === $defaultQueryJs ? '' : strtr( htmlentities( $defaultQueryJs, ENT_COMPAT ), $jsonAttrBrackets ) ) .
 				// 4.0.1: the AJAX endpoint accepts the prefilter only with this signature.
 				( '' === $defaultQueryJs ? '' : '" data-default-query-sig="' . esc_attr( WooBeWoo_PF_Woofilters::defaultQuerySig( (int) explode( '_', $viewId )[0], $defaultQueryJs ) ) ) .
 				'" data-filter-settings="' . $filterSettings . '" ' . $noWooPageData . $proAttributes .
@@ -997,7 +1008,7 @@ class WooBeWoo_PF_Woofilters_View extends WooBeWoo_PF_View {
 			$filter                    = WooBeWoo_PF_Dispatcher::applyFilters( 'controlFilterSettings', $filter );
 			$filter['blockAttributes'] = empty( $filter['blockAttributes'] ) ? '' : ' ' . $filter['blockAttributes'];
 			if ( $useTitleAsSlug ) {
-				$filter['blockAttributes'] .= ' data-title="' . $this->getFilterSetting( $filter['settings'], 'f_title', '' ) . '"';
+				$filter['blockAttributes'] .= ' data-title="' . esc_attr( $this->getFilterSetting( $filter['settings'], 'f_title', '' ) ) . '"';
 			}
 
 			$method = 'generate' . str_replace( 'wpf', '', $filter['id'] ) . 'FilterHtml';
@@ -3153,8 +3164,8 @@ class WooBeWoo_PF_Woofilters_View extends WooBeWoo_PF_View {
 
 				' data-query-logic="' . $logicSlug . $notValues .
 				'" data-radio="' . ( 'radio' === $type ? '1' : '0' ) .
-				'" data-taxonomy="' . $attrName .
-				'" data-label="' . ( '' !== $attrLabel ? $attrLabel : $filterNameSlug ) .
+				'" data-taxonomy="' . esc_attr( $attrName ) .
+				'" data-label="' . esc_attr( '' !== $attrLabel ? $attrLabel : $filterNameSlug ) .
 				'" data-hide-active="' . ( $hideEmptyActive ? '1' : '0' ) .
 				'" data-show-all="' . ( (int) $show_all_atts ) .
 				'" data-hide-single="' . ( (int) $hideBySingle ) . '"' .
@@ -3588,9 +3599,11 @@ class WooBeWoo_PF_Woofilters_View extends WooBeWoo_PF_View {
 			}
 			$termId      = isset( $filterItem->term_id ) ? $filterItem->term_id : '';
 			$style       = '';
-			$displayName = WooBeWoo_PF_Dispatcher::applyFilters( 'getItemDisplayName', empty( $filterItem->name_label ) ? $filterItem->name : $filterItem->name_label, $filterItem );
+			// 4.0.2: the name of a term or of a product author (a user's display name, which any account can set) is
+			// text; only a custom label set in the admin may carry markup.
+			$displayName = WooBeWoo_PF_Dispatcher::applyFilters( 'getItemDisplayName', empty( $filterItem->name_label ) ? esc_html( (string) $filterItem->name ) : $filterItem->name_label, $filterItem );
 
-			$addAttrs = $menuMode ? ' data-link="' . get_term_link( $termId, 'product_cat' ) . '"' : '';
+			$addAttrs = $menuMode ? ' data-link="' . esc_url( get_term_link( $termId, 'product_cat' ) ) . '"' : '';
 
 			$hasChildren = ! empty( $filterItem->children );
 
@@ -3629,15 +3642,15 @@ class WooBeWoo_PF_Woofilters_View extends WooBeWoo_PF_View {
 						$this->setFilterCss( '#' . self::$blockId . ' [data-term-id="' . $termId . '"] {' . $style . '}' );
 					}
 					$html .=
-						'<option data-term-name="' . esc_attr( $name ) .
-						'" value="' . $termId .
+						'<option data-term-name="' . htmlspecialchars( wp_strip_all_tags( html_entity_decode( (string) $name, ENT_QUOTES, 'UTF-8' ) ), ENT_QUOTES, 'UTF-8', true ) .
+						'" value="' . esc_attr( $termId ) .
 						'" data-term-slug="' . esc_attr( $slug ) .
-						'" data-count="' . $count .
-						'" data-term-id="' . $termId .
+						'" data-count="' . (int) $count .
+						'" data-term-id="' . esc_attr( $termId ) .
 						'" data-slug="' . esc_attr( $slug ) .
 						'" ' . $selected .
-						' data-img="' . $img .
-						'"' . $addAttrs . '>' . $pre . $displayName . ' ' . $countHtml . '</option>';
+						' data-img="' . esc_url( $img ) .
+						'"' . $addAttrs . '>' . $pre . wp_strip_all_tags( $displayName ) . ' ' . $countHtml . '</option>';
 				}
 				if ( $hasChildren && ! $loadViaAjax ) {
 					$tmpPre = ( $isHierarchical && ! $hideAllParent ) ? $pre . '&nbsp;&nbsp;&nbsp;' : $pre;
@@ -4219,12 +4232,12 @@ class WooBeWoo_PF_Woofilters_View extends WooBeWoo_PF_View {
 		$filterSlug        = $filterSlug ? $filterSlug : $filerList[ $filter['id'] ]['slug'];
 		$filterContentType = $filerList[ $filter['id'] ]['content_type'];
 
-		return ' data-filter-type="' . $filter['id'] . '"' .
-			' data-get-attribute="' . $filterName . '"' .
-			( $displayType ? ' data-display-type="' . $displayType . '"' : '' ) .
-			( $filterContentType ? ' data-content-type="' . $filterContentType . '"' : '' ) .
-			( $filterSlug ? ' data-slug="' . $filterSlug . '"' : '' ) .
-			( empty( $filter['uniqId'] ) ? '' : ' data-uniq-id="' . $filter['uniqId'] . '"' );
+		return ' data-filter-type="' . esc_attr( $filter['id'] ) . '"' .
+			' data-get-attribute="' . esc_attr( $filterName ) . '"' .
+			( $displayType ? ' data-display-type="' . esc_attr( $displayType ) . '"' : '' ) .
+			( $filterContentType ? ' data-content-type="' . esc_attr( $filterContentType ) . '"' : '' ) .
+			( $filterSlug ? ' data-slug="' . esc_attr( $filterSlug ) . '"' : '' ) .
+			( empty( $filter['uniqId'] ) ? '' : ' data-uniq-id="' . esc_attr( $filter['uniqId'] ) . '"' );
 	}
 
 	/**

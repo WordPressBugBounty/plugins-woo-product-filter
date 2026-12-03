@@ -301,7 +301,7 @@ class WooBeWoo_PF_Meta_Model extends WooBeWoo_PF_Model {
 				if ( ! $calculated ) {
 
 					$query     = '';
-					$whereMeta = $where . " AND m.meta_key='" . $keyName . "'";
+					$whereMeta = $where . " AND m.meta_key='" . esc_sql( $keyName ) . "'";
 					if ( $isMetaVar ) {
 						$keyDataVar = $keysModel->getKeyData( $keyNameVar, true );
 						if ( empty( $keyDataVar ) ) {
@@ -321,7 +321,7 @@ class WooBeWoo_PF_Meta_Model extends WooBeWoo_PF_Model {
 							$join .= ')';
 
 							if ( $isMetaVar ) {
-								$query = $insert . 'val_id) SELECT DISTINCT post_parent,0,' . $keyId . ',v.id' . $from . ' INNER ' . $join . $where . " AND m.meta_key='" . $keyNameVar . "' AND p.post_type='product_variation'";
+								$query = $insert . 'val_id) SELECT DISTINCT post_parent,0,' . $keyId . ',v.id' . $from . ' INNER ' . $join . $where . " AND m.meta_key='" . esc_sql( $keyNameVar ) . "' AND p.post_type='product_variation'";
 							} else {
 								set_time_limit( 300 ); // phpcs:ignore Squiz.PHP.DiscouragedFunctions.Discouraged
 								WooBeWoo_PF_Db::query( 'SET session wait_timeout=600' );
@@ -389,7 +389,7 @@ class WooBeWoo_PF_Meta_Model extends WooBeWoo_PF_Model {
 									if ( 5 == $keyType ) {
 										$valuesArr = empty( $values['meta_value'] ) ? false : explode( $woobewoo_pf_meta_separator, $values['meta_value'] );
 									} else {
-										$valuesArr = ( 7 == $keyType ? $values['meta_value'] : maybe_unserialize( $values['meta_value'] ) );
+										$valuesArr = ( 7 == $keyType ? $values['meta_value'] : ( is_serialized( $values['meta_value'] ) ? @unserialize( $values['meta_value'], array( 'allowed_classes' => false ) ) : $values['meta_value'] ) );
 									}
 									if ( is_array( $valuesArr ) ) {
 										++$j;
@@ -764,7 +764,7 @@ class WooBeWoo_PF_Meta_Model extends WooBeWoo_PF_Model {
 				$listIdsO = '';
 				$listIdsI = '';
 				foreach ( $data as $k => $values ) {
-					$valuesArr = maybe_unserialize( $values['meta_value'] );
+					$valuesArr = ( is_serialized( $values['meta_value'] ) ? @unserialize( $values['meta_value'], array( 'allowed_classes' => false ) ) : $values['meta_value'] );
 					if ( is_array( $valuesArr ) ) {
 						if ( $controlBundle ) {
 							$vars = array();
