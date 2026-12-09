@@ -87,6 +87,7 @@
 		if (W.Bar) { this.bar = new W.Bar(this); }
 		if (W.Finder) { this.finder = new W.Finder(this); }
 		this.setupShowMore();
+		this.setupTree();
 		this.syncStars();
 		this.renderChips();
 		this.bindRememberDesk();
@@ -383,6 +384,8 @@
 		this.root.querySelectorAll('[data-wpf4-block]').forEach(function (block) {
 			var lists = block.querySelectorAll('.wpf4__list, .wpf4__options--chips, .wpf4__options--squares, .wpf4__options--swatches');
 			lists.forEach(function (list) {
+				// A folding tree keeps its order: a lifted parent would leave its children behind (4.1.0).
+				if (list.querySelector('.wpf4__twist')) { return; }
 				var opts = [].slice.call(list.children).filter(function (el) { return el.classList && el.classList.contains('wpf4__opt'); });
 				var checked = opts.filter(function (el) { return el.classList.contains('is-checked') && !el.classList.contains('wpf4__opt--child'); });
 				if (!checked.length) { return; }
@@ -430,6 +433,7 @@
 			var r = ranges[key];
 			if (slider) {
 				if (slider.isDefault()) { return; }
+				if (slider.terms) { params['wpf_' + key] = slider.slugs().join(','); return; }
 				var v = slider.values();
 				params['wpf_' + key] = (v[0] > slider.min ? v[0] : '') + '-' + (v[1] < slider.max ? v[1] : '');
 			} else if (r.min !== '' || r.max !== '') {
@@ -486,6 +490,7 @@
 		this.sliders.forEach(function (s) {
 			var v = params['wpf_' + s.key];
 			if (!v) { s.set(s.min, s.max, true); return; }
+			if (s.terms) { s.setSlugs(String(v).split(','), true); return; }
 			var parts = String(v).split('-');
 			s.set(parts[0] === '' ? s.min : parseFloat(parts[0]), parts[1] === '' || parts[1] === undefined ? s.max : parseFloat(parts[1]), true);
 		});
@@ -732,6 +737,7 @@
 			if (s.rMin.disabled || s.isDefault()) { return; }
 			var v = s.values();
 			var label = v[0] > s.min && v[1] < s.max ? W.t('to', s.format(v[0]), s.format(v[1])) : (v[1] < s.max ? W.t('upTo', s.format(v[1])) : W.t('from', s.format(v[0])));
+			if (s.terms) { out.push({ key: s.key, value: s.slugs().join(','), label: W.t('to', s.format(v[0]), s.format(v[1])) }); return; }
 			out.push({ key: s.key, value: (v[0] > s.min ? v[0] : '') + '-' + (v[1] < s.max ? v[1] : ''), label: label });
 		});
 		return out;
@@ -928,15 +934,17 @@
 						var cnt = label.querySelector('.wpf4__count');
 						if (cnt) { cnt.textContent = W.formatCount(n); }
 						var empty = n === 0 && !input.checked;
-						label.classList.toggle('is-empty', empty);
+						// 4.1.0: grayed only when the block shows counts (3.x printed an empty choice as a plain one).
+						var gray = empty && block.dataset.showCount === '1';
+						label.classList.toggle('is-empty', gray);
 						if (block.dataset.hideEmpty === '1' && label.matches('.wpf4__opt')) { label.hidden = empty; }
-						if (block.dataset.kind === 'terms' || block.dataset.kind === 'author') { input.setAttribute('aria-disabled', empty ? 'true' : 'false'); }
+						if (block.dataset.kind === 'terms' || block.dataset.kind === 'author') { input.setAttribute('aria-disabled', gray ? 'true' : 'false'); }
 					}
 				});
 				block.querySelectorAll('select[data-wpf4-control] option').forEach(function (opt) {
 					if (opt.value === '' || block.dataset.kind === 'sort') { return; }
 					var n = f.counts[opt.value] !== undefined ? f.counts[opt.value] : 0;
-					opt.disabled = n === 0 && !opt.selected;
+					opt.disabled = block.dataset.showCount === '1' && n === 0 && !opt.selected;
 					if (opt.dataset.label) { opt.textContent = opt.dataset.label + (opt.dataset.count !== undefined ? ' (' + n + ')' : ''); }
 					opt.dataset.count = n;
 				});
@@ -1023,6 +1031,48 @@
 
 	Filter.prototype.refold = function () {
 		(this.folds || []).forEach(function (f) { f.update(); });
+	};
+
+	/* ---------------------------------------------------------------- category tree: fold / unfold a parent's children (4.1.0) */
+
+	/**
+	 * A parent row in a tree carries a fold toggle (.wpf4__twist, drawn by PHP with its first state). Its direct children
+	 * follow the toggle; deeper rows follow their own parent's state. Closed rows leave the flow and the tab order.
+	 */
+	Filter.prototype.setupTree = function () {
+		var self = this;
+		function depthOf(el) { return parseInt(el.dataset.depth, 10) || 0; }
+		function toggle(fold) {
+			var opt = fold.closest('.wpf4__opt');
+			if (!opt || !opt.parentNode) { return; }
+			var depth = depthOf(opt);
+			var open = fold.getAttribute('aria-expanded') !== 'true';
+			var inp = opt.querySelector('input');
+			fold.setAttribute('aria-expanded', open ? 'true' : 'false');
+			fold.setAttribute('aria-label', W.t(open ? 'hideSub' : 'showSub', (inp && inp.dataset.label) || opt.textContent.trim()));
+			var el = opt.nextElementSibling, closed = {};
+			while (el && el.classList && el.classList.contains('wpf4__opt') && depthOf(el) > depth) {
+				var d = depthOf(el), hide = !open;
+				for (var k = depth + 1; k < d && !hide; k++) { if (closed[k]) { hide = true; } }
+				el.classList.toggle('wpf4__opt--closed', hide);
+				var f = el.querySelector('.wpf4__twist');
+				closed[d] = f ? f.getAttribute('aria-expanded') !== 'true' : false;
+				el = el.nextElementSibling;
+			}
+			self.refold();
+		}
+		this.root.addEventListener('click', function (e) {
+			var fold = e.target.closest && e.target.closest('.wpf4__twist');
+			if (!fold || !self.root.contains(fold)) { return; }
+			e.preventDefault();
+			e.stopPropagation();
+			toggle(fold);
+		});
+		this.root.addEventListener('keydown', function (e) {
+			if (!e.target.matches || !e.target.matches('.wpf4__twist') || (e.key !== 'Enter' && e.key !== ' ')) { return; }
+			e.preventDefault();
+			toggle(e.target);
+		});
 	};
 
 	/**

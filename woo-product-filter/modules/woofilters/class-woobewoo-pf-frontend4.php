@@ -378,6 +378,14 @@ class WooBeWoo_PF_Frontend4 {
 	}
 
 	/**
+	 * 4.1.0: switched off from the filters list (wbw_off): prints nowhere, drives no query, answers no request.
+	 */
+	public static function is_off( $settings ) {
+		$s = isset( $settings['settings'] ) && is_array( $settings['settings'] ) ? $settings['settings'] : (array) $settings;
+		return ! empty( $s['wbw_off'] );
+	}
+
+	/**
 	 * Does the request carry a 4.0 filter parameter (wpf_size, wpf_price, pretty link vars...) and not only the
 	 * 3.x names a classic filter writes (wpf_filter_*, wpf_min_price, pr_*, product_tag_N, wpf_fbv...)?
 	 */
@@ -548,14 +556,14 @@ class WooBeWoo_PF_Frontend4 {
 				continue;
 			}
 			// A second search box gets its own key (q2, cf_<key>-2), the same rule as the engine.
-			$nb = WooBeWoo_PF_Engine::unique_block( WooBeWoo_PF_Engine::normalize_block( $block ), $seen );
+			$nb = WooBeWoo_PF_Engine::unique_block( WooBeWoo_PF_Engine::normalize_block( $block, $i ), $seen );
 			if ( ! $nb ) {
 				continue;
 			}
 			$seen[ $nb['key'] ] = 1;
 			$nb['index']        = $i;
 			$nb['display']      = self::display_type( $block, $nb['kind'], false, self::setting( $s, 'wbw_style' ) );
-			// One pick only: the builder's "Shoppers can pick more than one" off writes logic=single (and the 3.x radio look).
+			// One pick only: the builder's "Allow multiple selection" off writes logic=single (and the 3.x radio look).
 			$raw                = isset( $block['settings'] ) && is_array( $block['settings'] ) ? $block['settings'] : array();
 			$pickOne            = ( isset( $raw['logic'] ) && 'single' === $raw['logic'] ) || ( isset( $raw['f_frontend_type'] ) && 'radio' === $raw['f_frontend_type'] );
 			// 3.x blocks (no "logic"): on categories and brands the 3.x "list" type is the one-choice radio list.
@@ -577,6 +585,17 @@ class WooBeWoo_PF_Frontend4 {
 	/**
 	 * Display type of a block: `display_type` or the legacy f_frontend_type mapped, with per kind defaults.
 	 */
+	/**
+	 * The first number in a value name ("135 mm" is 135, "1,5" is 1.5), null when there is none (4.1.0, attribute slider).
+	 */
+	public static function term_number( $s ) {
+		$s = str_replace( ',', '.', (string) $s );
+		if ( preg_match( '/-?\d+(?:\.\d+)?/', $s, $m ) ) {
+			return (float) $m[0];
+		}
+		return null;
+	}
+
 	public static function display_type( $block, $kind, $mobile = false, $preset = '' ) {
 		$s = isset( $block['settings'] ) && is_array( $block['settings'] ) ? $block['settings'] : array();
 		$d = isset( $s['display_type'] ) ? sanitize_key( $s['display_type'] ) : '';
@@ -767,6 +786,7 @@ class WooBeWoo_PF_Frontend4 {
 			'all_products' => ! empty( $in['all_products'] ),
 			'base'         => '',
 			'title'        => isset( $in['title'] ) ? sanitize_text_field( (string) $in['title'] ) : '',
+			'k'            => isset( $in['k'] ) ? preg_replace( '/[^a-f0-9]/', '', (string) $in['k'] ) : '', // 4.1.0: the page key
 		);
 		if ( ! empty( $in['taxonomy'] ) && taxonomy_exists( sanitize_key( $in['taxonomy'] ) ) && ! empty( $in['term_id'] ) ) {
 			$ctx['taxonomy'] = sanitize_key( $in['taxonomy'] );
@@ -795,25 +815,59 @@ class WooBeWoo_PF_Frontend4 {
 	}
 
 	/**
+	 * 4.1.0: the page key of a filter, printed in its data-ctx and required by the JSON endpoint. A keyed hash of the
+	 * filter reference ("12" or "draft_<id>") with a secret this site makes once, so the key is the same on every page
+	 * and in every page cache; it changes only when the secret is deleted. Anyone who sees the filter has the key: it
+	 * proves that the filter is shown somewhere, nothing more, which is the point (the endpoint tells nothing a page
+	 * with the filter does not).
+	 */
+	public static function query_key( $ref ) {
+		return substr( hash_hmac( 'sha256', 'wpf4|' . (string) $ref, self::query_secret() ), 0, 20 );
+	}
+
+	public static function query_secret() {
+		static $secret = null;
+		if ( null === $secret ) {
+			$secret = (string) get_option( 'wpf4_query_secret', '' );
+			if ( strlen( $secret ) < 32 ) {
+				add_option( 'wpf4_query_secret', wp_generate_password( 48, false ), '', true );
+				$secret = (string) get_option( 'wpf4_query_secret', '' );
+			}
+		}
+		return $secret;
+	}
+
+	/**
+	 * May the JSON endpoint answer for this filter? The sanitized context must carry the filter's page key. The filter
+	 * `woobewoo_pf_query_allowed` can open it (a headless front end that calls the endpoint on its own) or close it further.
+	 */
+	public static function query_allowed( $filter, $ctx ) {
+		$ref = empty( $filter['draft'] ) ? (string) (int) $filter['id'] : 'draft_' . $filter['draft'];
+		$k   = isset( $ctx['k'] ) ? (string) $ctx['k'] : '';
+		$ok  = '' !== $k && hash_equals( self::query_key( $ref ), $k ) && ! self::is_off( $filter['settings'] );
+		return (bool) apply_filters( 'woobewoo_pf_query_allowed', $ok, $filter, $ctx );
+	}
+
+	/**
 	 * Engine for a filter row, query and page context.
 	 */
 	public static function make_engine( $filter, $query = null, $ctx = null ) {
 		$query = $query ? $query : WooBeWoo_PF_Query::from_request();
 		$ctx   = null === $ctx ? self::page_context( $filter['settings'] ) : $ctx;
-		$ectx  = array(
+		$blocks = self::blocks( $filter['settings'] );
+		$ectx   = array(
 			'filter_id'              => (int) $filter['id'],
 			'taxonomy'               => $ctx['taxonomy'],
 			'term_id'                => (int) $ctx['term_id'],
 			'search'                 => $ctx['search'],
 			'all_products'           => ! empty( $ctx['all_products'] ),
 			'variations_as_products' => (bool) self::setting( $filter['settings'], 'variations_as_products' ),
+			'default_sort'           => self::default_sort( $filter['settings'], $blocks ), // 4.1.0
 		);
-		$ectx  = apply_filters( 'woobewoo_pf_frontend4_engine_context', $ectx, $filter, $ctx );
-		$blocks = self::blocks( $filter['settings'] );
-		$engine = new WooBeWoo_PF_Engine( $query, array_map( function ( $b ) {
-			return $b['block'];
-		}, $blocks ), $ectx );
-		// normalize_block() already ran; copy resolved logic/display from blocks().
+		$ectx   = apply_filters( 'woobewoo_pf_frontend4_engine_context', $ectx, $filter, $ctx );
+		// 4.1.0: the normalized blocks go in as they are (unique keys, block positions for 3.x links).
+		$engine = new WooBeWoo_PF_Engine( $query, $blocks, $ectx );
+		// Resolved logic/display from blocks() (also for engines built from raw blocks).
 		foreach ( $blocks as $k => $b ) {
 			if ( isset( $engine->blocks[ $k ] ) ) {
 				$engine->blocks[ $k ]['logic']   = $b['logic'];
@@ -821,6 +875,28 @@ class WooBeWoo_PF_Frontend4 {
 			}
 		}
 		return $engine;
+	}
+
+	/**
+	 * 4.1.0: the sort a filter starts with when the link names none, as 3.x did: a Sort by block's preset ("Start
+	 * sorted by", f_default_sortby + f_hidden_sortby) first, else "Sort results by name after filtering"
+	 * (sort_by_title). '' = WooCommerce order. Applied by the engine (ctx default_sort) and preselected by the view.
+	 */
+	public static function default_sort( $settings, $blocks = null ) {
+		$blocks = null === $blocks ? self::blocks( $settings ) : $blocks;
+		foreach ( (array) $blocks as $b ) {
+			if ( empty( $b['kind'] ) || 'sort' !== $b['kind'] || empty( $b['block'] ) ) {
+				continue;
+			}
+			if ( ! self::block_setting( $b['block'], 'f_default_sortby' ) ) {
+				continue;
+			}
+			$v = sanitize_key( (string) self::block_setting( $b['block'], 'f_hidden_sortby', 'default' ) );
+			if ( '' !== $v && 'default' !== $v && in_array( $v, WooBeWoo_PF_Query::SORTS, true ) ) {
+				return $v;
+			}
+		}
+		return self::setting( $settings, 'sort_by_title' ) ? 'title' : '';
 	}
 
 	/**
@@ -843,7 +919,7 @@ class WooBeWoo_PF_Frontend4 {
 		$module   = self::$module ? self::$module : WooBeWoo_PF_Frame::_()->getModule( 'woofilters' );
 		$first4   = null;
 		foreach ( self::filters() as $f ) {
-			if ( ! self::is_engine4( $f['id'], $f['settings'] ) ) {
+			if ( ! self::is_engine4( $f['id'], $f['settings'] ) || self::is_off( $f['settings'] ) ) {
 				continue;
 			}
 			if ( null === $first4 ) {
@@ -914,7 +990,7 @@ class WooBeWoo_PF_Frontend4 {
 		$first = null;
 		foreach ( array_unique( $ids ) as $id ) {
 			$f = self::filter( $id );
-			if ( ! $f || ! self::is_engine4( $f['id'], $f['settings'] ) ) {
+			if ( ! $f || ! self::is_engine4( $f['id'], $f['settings'] ) || self::is_off( $f['settings'] ) ) {
 				continue;
 			}
 			if ( null === $first ) {
@@ -973,7 +1049,7 @@ class WooBeWoo_PF_Frontend4 {
 		if ( $query->is_empty() ) {
 			// "Show more" / infinite scroll: a reload or Back with page N in the URL shows pages 1..N.
 			if ( 'pages' !== $mode && $query->page > 1 ) {
-				$q->set( 'posts_per_page', WooBeWoo_PF_Engine::per_page() * $query->page );
+				$q->set( 'posts_per_page', WooBeWoo_PF_Engine::per_page( (int) self::setting( $filter['settings'], 'count_product_shop' ) ) * $query->page );
 				$q->set( 'paged', 1 );
 			}
 			return;
@@ -983,13 +1059,18 @@ class WooBeWoo_PF_Frontend4 {
 		$q->set( 'orderby', 'post__in' );
 		$q->set( 'order', 'ASC' );
 		$q->set( 'wpf4', 1 );
-		$per  = WooBeWoo_PF_Engine::per_page();
+		$per  = WooBeWoo_PF_Engine::per_page( (int) self::setting( $filter['settings'], 'count_product_shop' ) ); // 4.1.0: the filter's own count
 		if ( 'pages' !== $mode && $query->page > 1 ) {
 			$q->set( 'posts_per_page', $per * $query->page );
 			$q->set( 'paged', 1 );
 		} else {
 			// 4.0.1: page 1 keeps paged = 0, as WordPress sets it, so WooCommerce still prints the category description.
 			$q->set( 'paged', $query->page > 1 ? (int) $query->page : 0 );
+			// 4.1.0: the filter's own "Products per page" (count_product_shop) also sizes the numbered pages, as 3.x sized
+			// every filtered answer with it; without it WooCommerce's store value stays.
+			if ( (int) self::setting( $filter['settings'], 'count_product_shop' ) > 0 ) {
+				$q->set( 'posts_per_page', $per );
+			}
 		}
 		// Our own price range and stock are applied through post__in; remove WooCommerce's price meta query so a
 		// variable product whose variation matches is not dropped by the parent's min/max price.
@@ -1249,18 +1330,19 @@ class WooBeWoo_PF_Frontend4 {
 		}
 		$filterRaw = isset( $get['filter'] ) ? sanitize_text_field( (string) $get['filter'] ) : '';
 		$filter    = '' !== $filterRaw ? self::filter( ctype_digit( $filterRaw ) ? (int) $filterRaw : $filterRaw ) : null;
-		if ( ! $filter ) {
-			wp_send_json_error( array( 'message' => 'Unknown filter' ), 404 );
-		}
-		if ( ! self::is_engine4( $filter['id'], $filter['settings'] ) ) {
-			wp_send_json_error( array( 'message' => 'This filter uses the legacy engine' ), 400 );
+		$ctx       = self::sanitize_context( isset( $get['ctx'] ) ? $get['ctx'] : array() );
+		// 4.1.0 (4.0.2 audit follow-up): the endpoint answered any filter id. It now answers a request that carries the
+		// page key printed with the filter (data-ctx "k"), i.e. one from a page that shows it; the saved filters of a
+		// shop are not listable by number from outside. One answer for "no such filter", "Classic filter" and "wrong
+		// key": separate 404 / 400 / 403 answers told which ids exist and which engine they run (security review, 6 Dec 2026).
+		if ( ! $filter || ! self::is_engine4( $filter['id'], $filter['settings'] ) || ! self::query_allowed( $filter, $ctx ) ) {
+			wp_send_json_error( array( 'message' => 'The request does not carry the page key of this filter' ), 403 );
 		}
 		if ( ! empty( $get['wpf_nocache'] ) && ( defined( 'WPF_BENCHMARK' ) || apply_filters( 'woobewoo_pf_allow_nocache', false ) ) ) {
 			WooBeWoo_PF_Engine::$nocache = true;
 		}
 		$t0     = microtime( true );
 		$query  = WooBeWoo_PF_Query::from_params( $get );
-		$ctx    = self::sanitize_context( isset( $get['ctx'] ) ? $get['ctx'] : array() );
 		$engine = self::make_engine( $filter, $query, $ctx );
 		self::begin_request( $filter, $query, $ctx, $engine );
 
@@ -1284,7 +1366,7 @@ class WooBeWoo_PF_Frontend4 {
 		);
 		if ( ! $facetsOnly ) {
 			$mode     = self::setting( $filter['settings'], 'pagination_mode' );
-			$per      = WooBeWoo_PF_Engine::per_page();
+			$per      = WooBeWoo_PF_Engine::per_page( (int) self::setting( $filter['settings'], 'count_product_shop' ) ); // 4.1.0: the filter's own count
 			$page     = $engine->ids( $query->page, $per, $query->sort, false );
 			$out['pages']       = (int) $page['pages'];
 			$out['per_page']    = $per;
@@ -1680,6 +1762,10 @@ class WooBeWoo_PF_Frontend4 {
 					'remembered'  => __( 'You filtered by %s last time.', 'woo-product-filter' ),
 					'useAgain'    => __( 'Use it again?', 'woo-product-filter' ),
 					'showMore'    => __( 'Show more', 'woo-product-filter' ),
+					/* translators: %s: name of the parent category */
+					'showSub'     => __( 'Show the subcategories of %s', 'woo-product-filter' ),
+					/* translators: %s: name of the parent category */
+					'hideSub'     => __( 'Hide the subcategories of %s', 'woo-product-filter' ),
 					'loading'     => __( 'Loading…', 'woo-product-filter' ),
 					'error'       => __( 'Something went wrong. Try again.', 'woo-product-filter' ),
 					/* translators: %s: price */

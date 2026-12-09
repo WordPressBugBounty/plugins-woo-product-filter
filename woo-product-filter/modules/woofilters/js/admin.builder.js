@@ -54,10 +54,26 @@
 		state.main.finder.questions = {};
 	}
 	var RADIO_LIST = [ 'wpfCategory', 'wpfBrand', 'wpfPerfectBrand' ];
+	// 4.1.0: "A parent also finds products in its subcategories" (f_include_children). A 3.x block decides it the
+	// way the Classic engine did (look + "Hide sub-choices" + "Picking a parent also picks its children"); a 4.0
+	// block without the key always included the children.
+	function classicChildren( s ) {
+		var t = s.f_frontend_type || '';
+		if ( t === 'list' || t === 'dropdown' ) { return isOn( s.f_extend_parent_filtering ); }
+		if ( t === 'mul_dropdown' || t === 'multi' || t === 'buttons' || t === 'text' ) { return isOn( s.f_hide_taxonomy ); }
+		return true;
+	}
+	state.order.forEach( function ( ob ) {
+		if ( ob && ob.settings && RADIO_LIST.indexOf( ob.id ) >= 0 && ( typeof ob.settings.f_include_children === 'undefined' || ob.settings.f_include_children === null ) ) {
+			ob.settings.f_include_children = ( typeof ob.settings.logic === 'undefined' && ob.settings.f_frontend_type ? classicChildren( ob.settings ) : true ) ? '1' : '';
+		}
+	} );
 	// 3.x blocks have no "logic": on categories and brands the 3.x "list" type was the one-choice radio list.
 	state.order.forEach( function ( ob ) {
 		if ( ob && ob.settings && typeof ob.settings.logic === 'undefined' ) {
-			ob.settings.logic = ( RADIO_LIST.indexOf( ob.id ) >= 0 && ob.settings.f_frontend_type === 'list' ) || ob.settings.f_frontend_type === 'radio' ? 'single' : ( ob.settings.f_query_logic === 'and' ? 'and' : 'or' );
+			// 3.x keeps a category block's logic in f_multi_logic, every other block's in f_query_logic.
+			var legacyLogic = ob.id === 'wpfCategory' ? ob.settings.f_multi_logic : ob.settings.f_query_logic;
+			ob.settings.logic = ( RADIO_LIST.indexOf( ob.id ) >= 0 && ob.settings.f_frontend_type === 'list' ) || ob.settings.f_frontend_type === 'radio' ? 'single' : ( legacyLogic === 'and' ? 'and' : 'or' );
 		}
 	} );
 	if ( ! Array.isArray( state.main.finder.steps ) ) {
@@ -212,6 +228,10 @@
 			return 'dropdown';
 		}
 		if ( b.id === 'wpfPrice' ) {
+			return 'slider';
+		}
+		// 4.1.0: a 3.x "Slider" on an attribute is the slider look when this build offers it (Pro).
+		if ( legacy === 'slider' && ( S.displayFor[ b.id ] || [] ).indexOf( 'slider' ) >= 0 ) {
 			return 'slider';
 		}
 		if ( b.id === 'wpfOnSale' || b.id === 'wpfFeatured' ) {
@@ -413,7 +433,7 @@
 
 	function renderList() {
 		var html = '';
-		html += '<button type="button" class="wbw-block wbw-block--whole' + ( state.selected === 'filter' ? ' is-editing' : '' ) + '" data-select="filter"><svg class="wbw-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/></svg><span class="wbw-block__text"><span class="wbw-block__title">Whole filter</span><span class="wbw-block__spec">Where it shows · Phone · Speed</span></span>' + ( state.selected === 'filter' ? '<span class="wbw-block__state">Editing</span>' : '' ) + '</button>';
+		html += '<button type="button" class="wbw-block wbw-block--whole' + ( state.selected === 'filter' ? ' is-editing' : '' ) + '" data-select="filter"><svg class="wbw-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/></svg><span class="wbw-block__text"><span class="wbw-block__title">Filter settings</span><span class="wbw-block__spec">Where it shows · Phone · Speed</span></span>' + ( state.selected === 'filter' ? '<span class="wbw-block__state">Editing</span>' : '' ) + '</button>';
 		html += '<div class="wbw-hr" role="separator"></div>';
 		state.order.forEach( function ( b, i ) {
 			var off = b.settings.f_enable === false || b.settings.f_enable === '0' || b.settings.f_enable === '';
@@ -589,10 +609,10 @@
 	}
 	function engineOffLine( c ) {
 		if ( c.engine4Only && isClassic() ) {
-			return T.engine4Only || 'Works with the 4.0 engine only. Switch the engine at the top of this page to use it.';
+			return T.engine4Only || '4.0 engine only. Switch the engine at the top of this page to use it.';
 		}
 		if ( c.classicOnly && ! isClassic() ) {
-			return T.classicOnly || 'Works with the classic engine only. The 4.0 storefront does not use it.';
+			return T.classicOnly || 'Classic engine only. No effect with the 4.0 engine.';
 		}
 		return '';
 	}
@@ -678,7 +698,7 @@
 			}
 		} );
 		html += '</div>';
-		html += group( 'look', 'Look · pick a picture', true );
+		html += group( 'look', 'Display type', true );
 		html += group( 'phone', 'Phone' );
 		html += group( 'where', 'Where it shows' );
 		html += renderFinder();
@@ -771,11 +791,25 @@
 		return ( D.blockNames[ b.id ] ? D.blockNames[ b.id ].name : b.id ) + ' block';
 	}
 
+	/* 4.1.0: settings follow the look. A control with `looks` shows for those looks only; one with `not_looks` hides for them. */
+	function lookFits( c, cur ) {
+		var looks = c.looks || c.show_display; // Pro rows carry show_display
+		if ( looks && looks.indexOf( cur ) < 0 ) { return false; }
+		if ( c.not_looks && c.not_looks.indexOf( cur ) >= 0 ) { return false; }
+		return true;
+	}
+
 	function renderBlockPanel( b ) {
-		var html = '', shown = {};
-		html += '<div class="wbw-card"><h2 class="wbw-h2">' + esc( blockName( b ) ) + '</h2><p class="wbw-block-meta">' + esc( blockMeta( b ) ) + '</p><span class="wbw-kicker">Basics</span>';
+		var html = '', shown = {}, cur = currentDisplayType( b ), isOff = ( b.settings.f_enable === false || b.settings.f_enable === '' );
+		// 4.1.0: "Switch off" and "Remove" sit on the card header, not inside Advanced.
+		html += '<div class="wbw-card"><div class="wbw-block-head"><div><h2 class="wbw-h2">' + esc( blockName( b ) ) + '</h2><p class="wbw-block-meta">' + esc( blockMeta( b ) ) + '</p></div>';
+		html += '<div class="wbw-block-head__actions"><button type="button" class="wbw-btn wbw-btn--small" data-block-toggle="1">' + ( isOff ? 'Switch on' : 'Switch off' ) + '</button><button type="button" class="wbw-btn wbw-btn--small wbw-btn--danger" data-remove="1">Remove</button></div></div><span class="wbw-kicker">Basics</span>';
 		S.controls.forEach( function ( c ) {
-			if ( c.scope === 'block' && c.group === 'basics' && ( ! c.blocks || c.blocks.indexOf( b.id ) >= 0 ) ) {
+			if ( c.scope === 'block' && c.group === 'basics' && ( ! c.blocks || c.blocks.indexOf( b.id ) >= 0 ) && ! lookFits( c, cur ) ) {
+				shown[ c.key ] = true; // not for this look: not under Advanced either
+				return;
+			}
+			if ( c.scope === 'block' && c.group === 'basics' && ( ! c.blocks || c.blocks.indexOf( b.id ) >= 0 ) && lookFits( c, cur ) ) {
 				if ( c.id === 'pick_many' ) {
 					shown[ 'logic' ] = true;
 					html += row( c.label, c.help, toggleHtml( ( b.settings.logic || 'or' ) !== 'single', 'data-scope="block" data-key="logic" data-type="logic"', c.label ) );
@@ -787,8 +821,8 @@
 		} );
 		html += '</div>';
 
-		var types = S.displayFor[ b.id ] || [ 'list', 'chips', 'dropdown' ], cur = currentDisplayType( b );
-		html += '<div class="wbw-card"><span class="wbw-kicker wbw-kicker--pics">Look · pick a picture</span><div role="radiogroup" aria-label="How the choices look" class="wbw-cards wbw-cards--4">';
+		var types = S.displayFor[ b.id ] || [ 'list', 'chips', 'dropdown' ];
+		html += '<div class="wbw-card"><span class="wbw-kicker wbw-kicker--pics">Display type</span><div role="radiogroup" aria-label="How the choices look" class="wbw-cards wbw-cards--4">';
 		types.forEach( function ( t ) {
 			html += '<button type="button" class="wbw-pic-btn" role="radio" aria-checked="' + ( cur === t ? 'true' : 'false' ) + '" data-display="' + t + '">' + pic( t, blockName( b ) ) + esc( S.displayTypes[ t ] ? S.displayTypes[ t ].label : t ) + '</button>';
 		} );
@@ -797,7 +831,9 @@
 		S.controls.forEach( function ( c ) {
 			if ( c.scope === 'block' && c.group === 'look' && c.type !== 'display_type' && ( ! c.blocks || c.blocks.indexOf( b.id ) >= 0 ) ) {
 				shown[ c.key ] = true;
-				html += controlHtml( c, 'block', b.settings );
+				if ( lookFits( c, cur ) ) {
+					html += controlHtml( c, 'block', b.settings );
+				}
 			}
 		} );
 		html += '</div>';
@@ -828,7 +864,7 @@
 		}
 		Object.keys( S.blockKeys ).forEach( function ( key ) {
 			var def = S.blockKeys[ key ];
-			if ( shown[ key ] || def.type === 'hidden' || ( def.blocks && def.blocks.indexOf( b.id ) < 0 ) ) {
+			if ( shown[ key ] || def.type === 'hidden' || ( def.blocks && def.blocks.indexOf( b.id ) < 0 ) || ! lookFits( def, cur ) ) {
 				return;
 			}
 			if ( key === 'f_enable_title_mobile' ) {
@@ -841,7 +877,7 @@
 				addAdv( { id: 'adv_' + key, key: key, type: 'text', label: key.replace( /^f_/, '' ).replace( /_/g, ' ' ), classicOnly: ( S.engine4BlockKeys || [] ).length > 0 && ( S.engine4BlockKeys || [] ).indexOf( key ) < 0 } );
 			}
 		} );
-		html += '<details class="wbw-details"><summary>Advanced · ' + n + ' more settings</summary><p class="wbw-muted">Every setting from version 3 is still here: order of values, search inside the list, how many to show before "More", and more.</p>' + adv + otherEngineGroup( advOff, nOff ) + '<div class="wbw-actions" style="padding-top:16px"><button type="button" class="wbw-btn wbw-btn--small" data-block-toggle="1">' + ( b.settings.f_enable === false || b.settings.f_enable === '' ? 'Switch this block on' : 'Switch this block off' ) + '</button><button type="button" class="wbw-btn wbw-btn--small wbw-btn--danger" data-remove="1">Remove this block</button></div></details>';
+		html += '<details class="wbw-details"><summary>Advanced · ' + n + ' more settings</summary><p class="wbw-muted">Every setting from version 3 is still here: order of values, search inside the list, how many to show before "More", and more.</p>' + adv + otherEngineGroup( advOff, nOff ) + '</details>';
 		mid.innerHTML = html;
 	}
 
@@ -1149,6 +1185,9 @@
 	} );
 	function addBlock( id, attr ) {
 		var b = { id: id, uniqId: 'wpf_' + Date.now().toString( 36 ) + Math.floor( Math.random() * 1000 ), settings: { f_enable: true, f_enable_title: 'yes_open', f_enable_title_mobile: 'yes_open', logic: 'or' } };
+		if ( RADIO_LIST.indexOf( id ) >= 0 ) {
+			b.settings.f_include_children = '1';
+		}
 		if ( attr ) {
 			var a = attrById( attr );
 			b.settings.f_list = attr;

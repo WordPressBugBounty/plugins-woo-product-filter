@@ -388,6 +388,35 @@
 	display: none;
 }
 
+/* 4.1.0: a tree folds under its parents ("Fold subcategories under their parent"); closed rows leave the flow. */
+.wpf4.wpf4 .wpf4__opt.wpf4__opt--closed {
+	display: none;
+}
+.wpf4.wpf4 .wpf4__twist {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	flex: 0 0 auto;
+	width: 36px;
+	min-height: 36px;
+	margin-inline-start: auto;
+	border-radius: 8px;
+	color: var(--wpf4-ink-2);
+	cursor: pointer;
+}
+.wpf4.wpf4 .wpf4__twist:hover {
+	background: var(--wpf4-chip);
+	color: var(--wpf4-ink);
+}
+.wpf4.wpf4 .wpf4__twist .wpf4__icon {
+	width: 18px;
+	height: 18px;
+	transition: transform .15s;
+}
+.wpf4.wpf4 .wpf4__twist[aria-expanded="true"] .wpf4__icon {
+	transform: rotate(180deg);
+}
+
 /* chips, squares, swatches: the native input stays in the tab order, visually hidden */
 .wpf4.wpf4 .wpf4__chipOpt input,
 .wpf4__square input,
@@ -1935,3 +1964,6 @@ html.wpf4-bar-lock body {
    the same where :has() is missing). */
 body:has([data-wpf4] .wpf4__block--sort) .woocommerce-ordering,
 body:has([data-wpf4] .wpf4__block--sort) .wc-block-catalog-sorting { display: none; }
+
+/* 4.1.0: category / brand pictures before a choice (f_show_images) */
+.wpf4.wpf4 .wpf4__optImg { flex: none; object-fit: cover; border-radius: 3px; margin-inline-end: .45em; vertical-align: middle; }

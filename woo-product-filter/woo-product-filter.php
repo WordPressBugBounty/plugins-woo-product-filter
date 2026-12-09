@@ -3,7 +3,7 @@
  * Plugin Name: Product Filter for WooCommerce by WBW
  * Plugin URI: https://woobewoo.com/product/woocommerce-filter/
  * Description: Filter products in your store in most efficient way
- * Version: 4.0.3
+ * Version: 4.1.0
  * Author: woobewoo
  * Author URI: https://woobewoo.com/
  * Requires at least: 6.0
@@ -40,6 +40,19 @@ add_action(
 		if ( class_exists( \Automattic\WooCommerce\Utilities\FeaturesUtil::class ) ) {
 			\Automattic\WooCommerce\Utilities\FeaturesUtil::declare_compatibility( 'custom_order_tables', __FILE__, true );
 		}
+	}
+);
+
+/**
+ * The translations shipped in /languages. WordPress loads a wordpress.org language pack on its own and that one
+ * wins; this call adds the shipped file where no pack exists for the site's language (Hebrew, 4.1.0).
+ *
+ * @since 4.1.0
+ */
+add_action(
+	'init',
+	function () {
+		load_plugin_textdomain( 'woo-product-filter', false, dirname( plugin_basename( __FILE__ ) ) . '/languages' ); // phpcs:ignore PluginCheck.CodeAnalysis.DiscouragedFunctions.load_plugin_textdomainFound
 	}
 );
 
