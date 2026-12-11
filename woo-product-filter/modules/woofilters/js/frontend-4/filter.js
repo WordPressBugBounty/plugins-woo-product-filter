@@ -6,7 +6,10 @@
  */
 (function () {
 	'use strict';
-	var W = window.WPF4 = window.WPF4 || {};
+	// A plain object only: same-id elements in post content can make window.WPF4 a DOM collection.
+	var W = window.WPF4;
+	if (!W || W.constructor !== Object) { W = {}; }
+	window.WPF4 = W;
 	var cfg = window.wpf4Config || {};
 	var I18N = cfg.i18n || {};
 	var EXTRA = { and: 'and', inStock: 'In stock only', starsUp: '%d stars and up', noOptions: 'Nothing left to pick here.', showLess: 'Show less', clear: 'Clear', moreCount: '%1$s (%2$s)' };
@@ -16,9 +19,47 @@
 	var GRID_ITEMS = ':scope > .product, :scope > li.product, :scope > .e-loop-item, :scope > .wc-block-grid__product, :scope > .wc-block-product, :scope > li, :scope > .wc-block-product-template__item';
 	var uidCounter = 0;
 
+	/** 4.1.1: true when u (absolute or relative) is a page of this site. */
+	W.sameOrigin = function (u) {
+		try { return new URL(u, window.location.href).origin === window.location.origin; } catch (e) { return false; }
+	};
+	/**
+	 * 4.1.1: markup fetched from a page of this site, before it is put into the live document: no script elements,
+	 * no on* handlers, no javascript: addresses. The page is the site's own, so this changes nothing a product grid
+	 * needs; it keeps a forged filter root from turning fetched HTML into running code.
+	 */
+	W.clean = function (node) {
+		if (!node || node.nodeType !== 1) { return node; }
+		node.querySelectorAll('script, meta, base, animate, set, animateMotion, animateTransform, handler').forEach(function (s) { s.remove(); });
+		[node].concat(Array.prototype.slice.call(node.querySelectorAll('*'))).forEach(function (el) {
+			for (var i = el.attributes.length - 1; i >= 0; i--) {
+				var a = el.attributes[i], name = a.name.toLowerCase();
+				var val = String(a.value).replace(/[\s\u0000-\u001f]+/g, '').toLowerCase();
+				if (name.indexOf('on') === 0 || name === 'srcdoc' || /^(javascript|vbscript):/.test(val)) {
+					el.removeAttribute(a.name);
+				}
+			}
+		});
+		return node;
+	};
+	/**
+	 * 4.1.1: a root the plugin printed itself. The server prints a fresh random token on every root
+	 * (data-wpf4-root) and lists the page's tokens in the global wpf4Roots, printed right before this script;
+	 * markup written into post content carries no listed token and is left alone. The admin preview adds the
+	 * roots it swaps in itself (wbw-preview.js).
+	 */
+	W.trusted = function (root) {
+		var tok = Element.prototype.getAttribute.call(root, 'data-wpf4-root'), list = window.wpf4Roots;
+		return !!tok && Array.isArray(list) && list.indexOf(tok) >= 0;
+	};
 	W.t = function (key, a, b) {
 		var s = I18N[key] || EXTRA[key] || key;
-		return s.replace(/%1\$[sd]/g, a).replace(/%2\$[sd]/g, b).replace(/%[sd]/, a);
+		return s.replace(/%1\$[sd]/g, function () { return a; }).replace(/%2\$[sd]/g, function () { return b; }).replace(/%[sd]/, function () { return a; });
+	};
+	// Same as W.t for HTML: the translated text is escaped, the arguments are HTML the caller already escaped.
+	W.tHtml = function (key, a, b) {
+		var s = W.esc(I18N[key] || EXTRA[key] || key);
+		return s.replace(/%1\$[sd]/g, function () { return a; }).replace(/%2\$[sd]/g, function () { return b; }).replace(/%[sd]/, function () { return a; });
 	};
 	W.esc = function (s) {
 		return String(s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; });
@@ -300,7 +341,7 @@
 			for (var i = 0; i < mine.length; i++) {
 				var el = mine[i];
 				if (!theirs[i] || self.root.contains(el) || el.closest('[data-wpf4]') || done.some(function (d) { return d === el || d.contains(el) || el.contains(d); })) { continue; }
-				var fresh = document.importNode(theirs[i], true);
+				var fresh = W.clean(document.importNode(theirs[i], true));
 				el.replaceWith(fresh);
 				done.push(fresh);
 				if (el === self.addonWrapper) { self.addonWrapper = fresh; }
@@ -308,9 +349,9 @@
 			}
 		});
 		var rc = document.querySelectorAll('.woocommerce-result-count'), rc2 = doc.querySelectorAll('.woocommerce-result-count');
-		rc.forEach(function (n, i) { if (rc2[i] && !n.closest('[data-wpf4]')) { n.replaceWith(document.importNode(rc2[i], true)); } });
+		rc.forEach(function (n, i) { if (rc2[i] && !n.closest('[data-wpf4]')) { n.replaceWith(W.clean(document.importNode(rc2[i], true))); } });
 		var pg = document.querySelectorAll('.woocommerce-pagination'), pg2 = doc.querySelectorAll('.woocommerce-pagination');
-		pg.forEach(function (n, i) { if (!n.closest('[data-wpf4]')) { if (pg2[i]) { n.replaceWith(document.importNode(pg2[i], true)); } else { n.remove(); } } });
+		pg.forEach(function (n, i) { if (!n.closest('[data-wpf4]')) { if (pg2[i]) { n.replaceWith(W.clean(document.importNode(pg2[i], true))); } else { n.remove(); } } });
 		// Widgets with their own scripts (EA masonry, UAE grid) re-init on this event; jQuery widgets listen too.
 		document.dispatchEvent(new CustomEvent('wpf:addon-swapped', { detail: { filterId: this.id, selector: this.addonSelector } }));
 		if (window.jQuery) { window.jQuery(document.body).trigger('post-load'); }
@@ -814,11 +855,14 @@
 		if (dim) { dim.classList.add('wpf4-loading'); }
 		document.dispatchEvent(new CustomEvent('wpf:request', { detail: { filterId: this.id, params: params, reason: reason } }));
 		var pageMode = !!this.addonWrapper && reason !== 'facets';
+		// 4.1.1: the filtered page is fetched from this site only (buildUrl() keeps it here; this is the second lock).
+		var pageUrl = pageMode ? this.buildUrl(params) : '';
+		if (pageMode && !W.sameOrigin(pageUrl)) { pageMode = false; }
 		var jsonReq = fetch(this.endpoint(params, pageMode ? { facets_only: 1 } : {}), { credentials: 'same-origin', headers: { Accept: 'application/json' } })
 			.then(function (r) { if (!r.ok) { throw new Error('HTTP ' + r.status); } return r.json(); });
 		// Page-builder grid (Essential Addons, Ultimate Addons, Element Pack...): the grid is rendered by its widget,
 		// so the filtered page is fetched and the wrapper's content swapped, as the classic engine did.
-		var pageReq = pageMode ? fetch(this.buildUrl(params), { credentials: 'same-origin', headers: { Accept: 'text/html' } })
+		var pageReq = pageMode ? fetch(pageUrl, { credentials: 'same-origin', headers: { Accept: 'text/html' } })
 			.then(function (r) { if (!r.ok) { throw new Error('HTTP ' + r.status); } return r.text(); }) : Promise.resolve(null);
 		return Promise.all([jsonReq, pageReq])
 			.then(function (both) {
@@ -1212,8 +1256,11 @@
 	/* ---------------------------------------------------------------- URL and history */
 
 	Filter.prototype.buildUrl = function (params) {
-		var base = this.ctx.base || window.location.pathname;
-		var url = new URL(base, window.location.href);
+		var base = this.ctx.base || window.location.pathname, url = null;
+		try { url = new URL(base, window.location.href); } catch (e) { url = null; }
+		// 4.1.1: the page address stays on this site whatever the root's data-ctx says (a forged root could point
+		// it anywhere; the classic engine's safeLink does the same for links).
+		if (!url || url.origin !== window.location.origin) { url = new URL(window.location.pathname, window.location.href); }
 		Object.keys(params).forEach(function (k) { url.searchParams.set(k, params[k]); });
 		return url.toString().replace(/%2C/g, ',');
 	};
@@ -1327,8 +1374,8 @@
 		var saved = this.remembered();
 		if (!saved || !saved.labels || !saved.labels.length || !saved.params || this.pickedCount() > 0) { btn.hidden = true; return; }
 		var names = saved.labels.map(function (l) { return '<b>' + W.esc(l) + '</b>'; });
-		var list = names.length > 1 ? names.slice(0, -1).join(', ') + ' ' + W.t('and') + ' ' + names[names.length - 1] : names[0];
-		btn.querySelector('[data-wpf4-remember-text]').innerHTML = W.t('remembered', list) + ' <b>' + W.esc(W.t('useAgain')) + '</b>';
+		var list = names.length > 1 ? names.slice(0, -1).join(', ') + ' ' + W.esc(W.t('and')) + ' ' + names[names.length - 1] : names[0];
+		btn.querySelector('[data-wpf4-remember-text]').innerHTML = W.tHtml('remembered', list) + ' <b>' + W.esc(W.t('useAgain')) + '</b>';
 		btn.hidden = false;
 		btn.addEventListener('click', function () {
 			btn.hidden = true;
@@ -1359,14 +1406,17 @@
 	// A filter with a Sort by block replaces the shop's own "Default sorting" dropdown: two sort menus confuse
 	// shoppers. filter.css hides it with :has(); this covers browsers without :has().
 	function hideShopSort() {
-		if (!document.querySelector('[data-wpf4] .wpf4__block--sort')) { return; }
+		if (!W.filters.some(function (f) { return !!f.root.querySelector('.wpf4__block--sort'); })) { return; }
 		document.querySelectorAll('.woocommerce-ordering, .wc-block-catalog-sorting').forEach(function (el) {
 			if (!el.closest('[data-wpf4]')) { el.style.display = 'none'; }
 		});
 	}
 	function boot() {
 		document.querySelectorAll('[data-wpf4]').forEach(function (root) {
-			if (!root.wpf4) { root.wpf4 = new Filter(root); }
+			// 4.1.1: only roots the plugin printed (W.trusted); a [data-wpf4] element from post content is left alone.
+			try {
+				if (!root.wpf4 && W.trusted(root)) { root.wpf4 = new Filter(root); }
+			} catch (e) { /* keep starting the other roots */ }
 		});
 		hideShopSort();
 	}
