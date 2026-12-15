@@ -5,7 +5,7 @@ Tags: product filter, woocommerce product filter, ajax filter, woocommerce filte
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 4.1.1
+Stable tag: 4.1.2
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -49,7 +49,7 @@ Everything on this page is in the free plugin unless it says Pro. You never need
 
 * **Free:** the one click setup, the phone drawer, every filter type below, swatches, brands, the fast engine, clean links, version history and the switch from other filter plugins.
 * **Pro adds tools for selling more:** answer pages Google and AI assistants can quote, a plain words bar ("red shoes under $100 in 42"), demand insights, saved searches and alerts, A/B testing, merchandising and priority support.
-* **Pro licenses are lifetime or yearly,** each with a 14-day money-back guarantee.
+* **Pro licenses are lifetime or yearly,** for 1, 5 or unlimited sites, from $99 once or $59 a year, each with a 14-day money-back guarantee.
 
 [Compare Free and Pro](https://woobewoo.com/woocommerce-product-filter/?utm_source=wordpress&utm_medium=description&utm_campaign=filter&utm_content=free-pro) | [Try the live demo](https://woobewoo.com/woocommerce-product-filter/?utm_source=wordpress&utm_medium=description&utm_campaign=filter&utm_content=free-pro-demo)
 
@@ -160,7 +160,7 @@ Pro is an add-on: the free plugin stays installed and active.
 * **More:** up to four colors per swatch, custom field ranges, a year, make and model finder, product feeds, a headless filter API with keys, and AI agents that can create and change your filters.
 * **Priority support** from the developers, with a first reply within one business day.
 
-Pro licenses are lifetime or yearly, for one site, five sites or unlimited sites. Tell us within 14 days of any purchase or renewal and we refund it in full, no questions asked. If you do not renew a yearly license, the plugin keeps working; updates and support stop.
+Pro licenses are lifetime or yearly, for 1, 5 or unlimited sites: $99, $159 or $249 once, or $59, $89 or $149 a year. Tell us within 14 days of any purchase or renewal and we refund it in full, no questions asked. If you do not renew a yearly license, the plugin keeps working; updates and support stop.
 
 [See Pro and the live demo on woobewoo.com](https://woobewoo.com/woocommerce-product-filter/?utm_source=wordpress&utm_medium=description&utm_campaign=filter&utm_content=pro-list)
 
@@ -209,7 +209,7 @@ Yes. Every filter type, the smart setup, the phone drawer, swatches, brands, cle
 
 = What does Pro add? =
 
-Pro adds answer pages, the plain words bar, demand insights, saved searches and alerts, A/B testing, merchandising, product feeds and priority support. Licenses are lifetime or yearly, with a full refund within 14 days. [See Product Filter Pro](https://woobewoo.com/woocommerce-product-filter/?utm_source=wordpress&utm_medium=faq&utm_campaign=filter&utm_content=faq-pro).
+Pro adds answer pages, the plain words bar, demand insights, saved searches and alerts, A/B testing, merchandising, product feeds and priority support. Licenses are lifetime or yearly for 1, 5 or unlimited sites, from $99 once or $59 a year, with a full refund within 14 days. [See Product Filter Pro](https://woobewoo.com/woocommerce-product-filter/?utm_source=wordpress&utm_medium=faq&utm_campaign=filter&utm_content=faq-pro).
 
 = Do I need both the free and Pro plugins? =
 
@@ -295,6 +295,16 @@ This plugin may communicate with the following third-party services:
 18. Pro: A/B testing. Two filters, half the shoppers each, carts and orders compared.
 
 == Changelog ==
+
+= 4.1.2 - 14/12/2026 =
+* Fix - 4.0 engine: "Hide this block when it has one choice" works, and a block with no choice left hides when "Hide choices with no products" is on.
+* Fix - Builder: a filter can have more than one Tag, Category or Brand block again, and each block's choices are picked by name.
+* Fix - Unchecked checkboxes and radio buttons show again when plugin styles are disabled.
+* Fix - Help: the Pro ticket link opened a missing page.
+* Tweak - Upgrade screen: plans for 1, 5 or unlimited sites with yearly and lifetime prices, and the 14-day refund, the same as on woobewoo.com.
+* Tweak - Builder: Pro looks and settings are shown with a Pro label and open the plans; nothing changes in the filter.
+* Tweak - Speed and SEO, Switch from another filter: the Pro features that extend them are shown with the plans; nothing shows while Pro is active.
+* Tweak - Fresh translation template.
 
 = 4.1.1 - 11/12/2026 =
 * Fix - Security - Hardening. Reported through Patchstack.
