@@ -2,7 +2,7 @@
 /**
  * Product Filter by WBW - WooBeWoo_PF_Woofilters_Model Class
  *
- * @version 4.0.0
+ * @version 4.1.3
  *
  * @author woobewoo
  */
@@ -445,6 +445,22 @@ class WooBeWoo_PF_Woofilters_Model extends WooBeWoo_PF_Model {
 			}
 			$data['settings']['frontend_engine'] = $engine;
 		}
+		// 4.1.3: on a site that started on 4.x the classic engine is not offered; a filter is stored as classic only
+		// when it already was (set to classic before 4.1.3).
+		if ( isset( $data['settings']['frontend_engine'] ) && in_array( (string) $data['settings']['frontend_engine'], array( 'legacy', 'classic' ), true ) && is_callable( array( 'WooBeWoo_PF_Frontend4', 'classic_available' ) ) && ! WooBeWoo_PF_Frontend4::classic_available() ) {
+			$wasClassic = false;
+			if ( ! empty( $data['id'] ) ) {
+				$row        = $this->getById( (int) $data['id'] );
+				$wasClassic = $row && 'legacy' === WooBeWoo_PF_Frontend4::stored_engine_of( (int) $data['id'], woobewoo_pf_decode_settings( $row['setting_data'] ) );
+			}
+			if ( ! $wasClassic ) {
+				$data['settings']['frontend_engine'] = '4';
+			}
+		}
+		// 4.1.3: Classic mode, every filter saved (builder, setup, duplicate) is stored as a classic filter.
+		if ( isset( $data['settings'] ) && is_array( $data['settings'] ) && is_callable( array( 'WooBeWoo_PF_Frontend4', 'classic_mode' ) ) && WooBeWoo_PF_Frontend4::classic_mode() ) {
+			$data['settings']['frontend_engine'] = 'legacy';
+		}
 
 		$data['settings']['filters']['order'] = isset( $settings['filters'] ) && isset( $settings['filters']['order'] ) ? $settings['filters']['order'] : '';
 		$notEdit                              = array( 'filters' );
@@ -475,13 +491,12 @@ class WooBeWoo_PF_Woofilters_Model extends WooBeWoo_PF_Model {
 	/**
 	 * WPML string translation.
 	 *
-	 * @version 3.4.6
+	 * @version 4.1.3
 	 */
 	private function translateStrings( $data_settings ) {
 		$filters_arr = json_decode( $data_settings['filters']['order'], true );
-		// print_r($filters_arr);
-		// die;
-		// here goes othes filter options strings
+
+		// here goes others filter options strings
 		if ( is_array( $filters_arr ) ) {
 			foreach ( $filters_arr as $key => $filter ) {
 				if ( isset( $filter['settings']['f_dropdown_first_option_text'] ) ) {
@@ -520,6 +535,16 @@ class WooBeWoo_PF_Woofilters_Model extends WooBeWoo_PF_Model {
 			}
 		}
 		// here goes other plugin settings strings
+		if ( empty( $data_settings['settings']['frontend_engine'] ) && is_callable( array( 'WooBeWoo_PF_Frontend4', 'get_translatable_settings' ) ) ) {
+			$get_translatable_settings = WooBeWoo_PF_Frontend4::get_translatable_settings();
+			$schema                    = WooBeWoo_PF_Frontend4::schema();
+			foreach ( $get_translatable_settings as $key ) {
+				$value = array_key_exists( $key, $data_settings ) ? (string) $data_settings[ $key ] : ( isset( $schema[ $key ]['default'] ) ? (string) $schema[ $key ]['default'] : '' );
+				if ( '' !== trim( $value ) ) {
+					woobewoo_pf_translate_string( $value, '', 'woo-product-filter', true );
+				}
+			}
+		}
 		if ( ! empty( $data_settings['filtering_button_word'] ) ) {
 			woobewoo_pf_translate_string( $data_settings['filtering_button_word'], '', 'woo-product-filter', true );
 		}

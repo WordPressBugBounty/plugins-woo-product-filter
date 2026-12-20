@@ -314,6 +314,9 @@ class WooBeWoo_PF_Woofilters extends WooBeWoo_PF_Module {
 	 * @since 4.0.0
 	 */
 	public function hasVariationStockIndex( $has ) {
+		if ( is_callable( array( 'WooBeWoo_PF_Frontend4', 'classic_mode' ) ) && WooBeWoo_PF_Frontend4::classic_mode() ) {
+			return (bool) $has;
+		}
 		return class_exists( 'WooBeWoo_PF_Index' ) && WooBeWoo_PF_Index::installed() ? true : (bool) $has;
 	}
 

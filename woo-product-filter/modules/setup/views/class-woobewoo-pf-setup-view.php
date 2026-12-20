@@ -50,9 +50,12 @@ class WooBeWoo_PF_Setup_View extends WooBeWoo_PF_View {
 			'types'          => $types,
 			'colours'        => $model->getThemeColours(),
 			'hasFilters'     => $module->countFilters(),
+			// 4.1.3: the names in use, so the suggested name ("Shop filter 2") is not one of them.
+			'filterTitles'   => array_map( 'strval', (array) WooBeWoo_PF_Db::get( 'SELECT title FROM `@__filters`', 'col' ) ),
 			'isPro'          => (bool) WooBeWoo_PF_Frame::_()->isPro(),
 			'pro'            => $this->proLine(),
 			'health'         => $health,
+			'classicMode'    => is_callable( array( 'WooBeWoo_PF_Frontend4', 'classic_mode' ) ) && WooBeWoo_PF_Frontend4::classic_mode(),
 			'firstWeekDate'  => date_i18n( 'j F', time() + 7 * DAY_IN_SECONDS ),
 			'builderExists'  => (bool) WooBeWoo_PF_Frame::_()->getModule( 'woofilters' ),
 			'addProductUrl'  => admin_url( 'post-new.php?post_type=product' ),

@@ -17,7 +17,7 @@
  * all other taxonomies (categories, tags, brand, attributes that are not used for variations, and "any" attributes),
  * so a query over leaf rows (everything except variable parents) is variation aware by construction.
  *
- * @version 4.0.0
+ * @version 4.1.3
  * @since   4.0.0
  *
  * @author woobewoo
@@ -27,7 +27,7 @@ defined( 'ABSPATH' ) || exit;
 
 class WooBeWoo_PF_Index extends WooBeWoo_PF_Module {
 
-	const DB_VERSION   = '6';
+	const DB_VERSION   = '7';
 	const OPT_STATE    = 'wpf_index_state';
 	const OPT_PROGRESS = 'wpf_index_rebuild';
 	const OPT_QUEUE    = 'wpf_index_queue';
@@ -117,6 +117,8 @@ class WooBeWoo_PF_Index extends WooBeWoo_PF_Module {
 
 	/**
 	 * Create or upgrade the tables (dbDelta), stamp the state option and remember filters that pre-date 4.0.
+	 *
+	 * @version 4.1.3
 	 */
 	public static function install_tables() {
 		global $wpdb;
@@ -146,6 +148,7 @@ class WooBeWoo_PF_Index extends WooBeWoo_PF_Module {
   menu_order int(11) NOT NULL DEFAULT 0,
   author_id bigint(20) unsigned NOT NULL DEFAULT 0,
   title varchar(191) NOT NULL DEFAULT '',
+  sku varchar(191) NOT NULL DEFAULT '',
   created datetime NULL,
   modified datetime NULL,
   indexed_at datetime NOT NULL,
@@ -155,6 +158,7 @@ class WooBeWoo_PF_Index extends WooBeWoo_PF_Module {
   KEY published_stock_price (published,stock_status,price),
   KEY published_price (published,price),
   KEY sort_default (published,parent_id,menu_order,title),
+  KEY published_sku (published,sku),
   KEY author_id (author_id),
   KEY root_id (root_id)
 ) $charset;"
@@ -204,6 +208,12 @@ class WooBeWoo_PF_Index extends WooBeWoo_PF_Module {
 		}
 		$prevVersion         = empty( $state['db_version'] ) ? '' : (string) $state['db_version'];
 		$layoutChanged       = '' !== $prevVersion && self::DB_VERSION !== $prevVersion && ! empty( $state['last_full_run'] );
+
+		// 6 -> 7 added `sku` (4.1.3): copy the product's _sku meta in place, no rebuild needed. Done before the version
+		if ( '' !== $prevVersion && (int) $prevVersion < 7 ) {
+			$wpdb->query( "UPDATE {$t['products']} i INNER JOIN {$wpdb->postmeta} pm ON pm.post_id = i.product_id AND pm.meta_key = '_sku' SET i.sku = LEFT(pm.meta_value, 191)" ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- direct query on our own facet index tables (names from self::tables() / $this->t, built from $wpdb->prefix); every value is cast or $wpdb->prepare()d
+		}
+
 		$state['db_version'] = self::DB_VERSION;
 		update_option( self::OPT_STATE, $state, true );
 		// Keys replaced since 4.0.0 development builds (dbDelta only adds).
@@ -390,9 +400,34 @@ class WooBeWoo_PF_Index extends WooBeWoo_PF_Module {
 		return $exists;
 	}
 
+	/**
+	 * 4.1.3: Classic mode is on (WooBeWoo_PF_Frontend4::classic_mode()).
+	 */
+	public static function classic_mode() {
+		return is_callable( array( 'WooBeWoo_PF_Frontend4', 'classic_mode' ) ) && WooBeWoo_PF_Frontend4::classic_mode();
+	}
+
+	/**
+	 * 4.1.3: drop the index jobs still queued (Classic mode turned on).
+	 */
+	public static function unschedule_all() {
+		foreach ( array( self::HOOK_BATCH, self::HOOK_QUEUE ) as $hook ) {
+			if ( function_exists( 'as_unschedule_all_actions' ) ) {
+				as_unschedule_all_actions( $hook );
+			}
+			wp_clear_scheduled_hook( $hook );
+		}
+	}
+
 	/* ------------------------------------------------------------------ hooks */
 
 	protected function hooks() {
+		// 4.1.3: Classic mode, the index is not built or kept up to date. Jobs still queued finish without work.
+		if ( self::classic_mode() ) {
+			add_action( self::HOOK_BATCH, '__return_null', 10, 0 );
+			add_action( self::HOOK_QUEUE, '__return_null', 10, 0 );
+			return;
+		}
 		// Tables are created or upgraded after `init` (never while plugins load: cron constants and
 		// WooCommerce are not ready yet) and on activation.
 		if ( did_action( 'init' ) ) {
@@ -583,6 +618,9 @@ class WooBeWoo_PF_Index extends WooBeWoo_PF_Module {
 	 * Schedule a job through Action Scheduler when WooCommerce provides it, else WP-Cron.
 	 */
 	public static function schedule( $hook, $args = array(), $delay = 0 ) {
+		if ( self::classic_mode() ) {
+			return false;
+		}
 		if ( ! did_action( 'init' ) ) {
 			// Too early: queue the call for after init.
 			add_action(
@@ -595,7 +633,10 @@ class WooBeWoo_PF_Index extends WooBeWoo_PF_Module {
 			return true;
 		}
 		if ( function_exists( 'as_schedule_single_action' ) ) {
-			if ( function_exists( 'as_has_scheduled_action' ) && as_has_scheduled_action( $hook, $args, 'woo-product-filter' ) ) {
+			// 4.1.3: only a pending twin counts. as_has_scheduled_action() also matches the action that is running
+			// right now, so a job that rescheduled itself with the same arguments (a batch that found the lock busy,
+			// the queue runner with more ids left) was dropped and the rebuild stopped for good.
+			if ( self::has_pending( $hook, $args ) ) {
 				return true;
 			}
 			as_schedule_single_action( time() + (int) $delay, $hook, $args, 'woo-product-filter' );
@@ -605,6 +646,91 @@ class WooBeWoo_PF_Index extends WooBeWoo_PF_Module {
 			wp_schedule_single_event( time() + (int) $delay, $hook, $args );
 		}
 		return true;
+	}
+
+	/**
+	 * A pending (not running) Action Scheduler action for this hook and these arguments.
+	 */
+	private static function has_pending( $hook, $args ) {
+		if ( ! function_exists( 'as_get_scheduled_actions' ) || ! class_exists( 'ActionScheduler_Store' ) ) {
+			return function_exists( 'as_has_scheduled_action' ) && as_has_scheduled_action( $hook, $args, 'woo-product-filter' );
+		}
+		$ids = as_get_scheduled_actions(
+			array(
+				'hook'     => $hook,
+				'args'     => $args,
+				'group'    => 'woo-product-filter',
+				'status'   => ActionScheduler_Store::STATUS_PENDING,
+				'per_page' => 1,
+			),
+			'ids'
+		);
+		return ! empty( $ids );
+	}
+
+	/**
+	 * 4.1.3: a rebuild marked running whose next batch is gone (a crashed or killed batch, a lost cron event) picks
+	 * up where it stopped instead of sitting at the same count until the 15-minute stale limit. Called by the Speed
+	 * and SEO meter while it polls and by the Rebuild button. Returns true when a batch was put back in the queue.
+	 */
+	public static function resume_stalled() {
+		if ( self::classic_mode() ) {
+			return false;
+		}
+		$p = self::progress();
+		if ( empty( $p['running'] ) || empty( $p['started'] ) ) {
+			return false;
+		}
+		$last = empty( $p['updated'] ) ? (int) $p['started'] : (int) $p['updated'];
+		if ( ( time() - $last ) < 2 * MINUTE_IN_SECONDS ) {
+			return false; // a batch may still be working
+		}
+		$args = array( empty( $p['last_id'] ) ? 0 : (int) $p['last_id'], (int) $p['started'] );
+		if ( function_exists( 'as_schedule_single_action' ) ) {
+			if ( function_exists( 'as_has_scheduled_action' ) && as_has_scheduled_action( self::HOOK_BATCH, null, 'woo-product-filter' ) ) {
+				return false; // a batch is pending or running
+			}
+		} elseif ( wp_next_scheduled( self::HOOK_BATCH, $args ) ) {
+			return false;
+		}
+		$p['updated'] = time();
+		self::save_progress( $p );
+		self::schedule( self::HOOK_BATCH, $args, 0 );
+		return true;
+	}
+
+	/**
+	 * 4.1.3: the storefront never looked at whether the index is whole, so after a build that stopped partway results
+	 * and counts came from the indexed part only until someone opened Speed and SEO. Run on shutdown of a storefront
+	 * request at most every 5 minutes (the time is kept in the state option, which is already loaded): a build marked
+	 * running is picked up again if its next batch is gone (resume_stalled()); otherwise published products with no
+	 * index row go to the update queue, up to 5000 per check, and the queue runner indexes them in batches.
+	 */
+	public static function storefront_check() {
+		global $wpdb;
+		if ( self::classic_mode() || ! self::installed() ) {
+			return;
+		}
+		$state = self::state();
+		$now   = time();
+		if ( ! empty( $state['checked'] ) && ( $now - (int) $state['checked'] ) < 5 * MINUTE_IN_SECONDS && (int) $state['checked'] <= $now ) {
+			return;
+		}
+		$state['checked'] = $now;
+		update_option( self::OPT_STATE, $state, true );
+		if ( self::progress_running() ) {
+			self::resume_stalled();
+			return;
+		}
+		$t   = self::tables();
+		$ids = $wpdb->get_col( $wpdb->prepare( "SELECT p.ID FROM {$wpdb->posts} p LEFT JOIN {$t['products']} i ON i.product_id = p.ID WHERE p.post_type = 'product' AND p.post_status = 'publish' AND i.product_id IS NULL ORDER BY p.ID ASC LIMIT %d", 5000 ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- our own index table name from self::tables(); the limit is prepared
+		if ( ! $ids ) {
+			return;
+		}
+		$queue = get_option( self::OPT_QUEUE, array() );
+		$queue = array_values( array_unique( array_merge( is_array( $queue ) ? $queue : array(), array_map( 'intval', $ids ) ) ) );
+		update_option( self::OPT_QUEUE, $queue, false );
+		self::schedule( self::HOOK_QUEUE, array(), 0 );
 	}
 
 	public static function lock() {
@@ -624,7 +750,11 @@ class WooBeWoo_PF_Index extends WooBeWoo_PF_Module {
 	 */
 	public static function schedule_full_rebuild() {
 		global $wpdb;
+		if ( self::classic_mode() ) {
+			return self::progress();
+		}
 		if ( self::progress_running() ) {
+			self::resume_stalled();
 			return self::progress();
 		}
 		$total = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_type = 'product' AND post_status NOT IN ('trash','auto-draft')" ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
@@ -771,6 +901,9 @@ class WooBeWoo_PF_Index extends WooBeWoo_PF_Module {
 	 */
 	public static function index_missing( $limit = 0 ) {
 		global $wpdb;
+		if ( self::classic_mode() ) {
+			return 0;
+		}
 		$t   = self::tables();
 		$sql = "SELECT p.ID FROM {$wpdb->posts} p LEFT JOIN {$t['products']} i ON i.product_id = p.ID WHERE p.post_type = 'product' AND p.post_status NOT IN ('trash','auto-draft') AND i.product_id IS NULL ORDER BY p.ID ASC";
 		if ( $limit > 0 ) {
@@ -1147,7 +1280,7 @@ class WooBeWoo_PF_Index extends WooBeWoo_PF_Module {
 		foreach ( $rowsP as $r ) {
 			$vals[] = $wpdb->prepare(
 				// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- self::num() returns a numeric literal or NULL, never request data
-				'(%d,%d,%d,%s,' . self::num( $r['price'] ) . ',' . self::num( isset( $r['price_max'] ) ? $r['price_max'] : $r['price'] ) . ',' . self::num( $r['regular_price'] ) . ',' . self::num( $r['sale_price'] ) . ',%d,%s,' . self::num( $r['stock_qty'], true ) . ',%f,%d,%d,%d,%d,%d,%d,%s,%s,%s,%s)',
+				'(%d,%d,%d,%s,' . self::num( $r['price'] ) . ',' . self::num( isset( $r['price_max'] ) ? $r['price_max'] : $r['price'] ) . ',' . self::num( $r['regular_price'] ) . ',' . self::num( $r['sale_price'] ) . ',%d,%s,' . self::num( $r['stock_qty'], true ) . ',%f,%d,%d,%d,%d,%d,%d,%s,%s,%s,%s,%s)',
 				$r['product_id'],
 				$r['parent_id'],
 				isset( $r['root_id'] ) ? $r['root_id'] : ( $r['parent_id'] ? $r['parent_id'] : $r['product_id'] ),
@@ -1162,12 +1295,13 @@ class WooBeWoo_PF_Index extends WooBeWoo_PF_Module {
 				$r['menu_order'],
 				$r['author_id'],
 				$r['title'],
+				$r['sku'] ?? '',
 				$r['created'],
 				$r['modified'],
 				$now
 			);
 		}
-		$wpdb->query( "INSERT INTO {$t['products']} (product_id,parent_id,root_id,product_type,price,price_max,regular_price,sale_price,on_sale,stock_status,stock_qty,rating,review_count,total_sales,featured,published,menu_order,author_id,title,created,modified,indexed_at) VALUES " . implode( ',', $vals ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- every value tuple comes out of $wpdb->prepare() (self::num() returns a numeric literal or NULL); only our own index table names are interpolated
+		$wpdb->query( "INSERT INTO {$t['products']} (product_id,parent_id,root_id,product_type,price,price_max,regular_price,sale_price,on_sale,stock_status,stock_qty,rating,review_count,total_sales,featured,published,menu_order,author_id,title,sku,created,modified,indexed_at) VALUES " . implode( ',', $vals ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- every value tuple comes out of $wpdb->prepare() (self::num() returns a numeric literal or NULL); only our own index table names are interpolated
 
 		if ( $rowsT ) {
 			$vals = array();
@@ -1208,6 +1342,8 @@ class WooBeWoo_PF_Index extends WooBeWoo_PF_Module {
 
 	/**
 	 * One products table row from a WC product or variation.
+	 *
+	 * @version 4.1.3
 	 */
 	private static function product_row( $product, $parent_id, $visible, $now, $post, $parent = null ) {
 		$price   = $product->get_price( 'edit' );
@@ -1247,6 +1383,7 @@ class WooBeWoo_PF_Index extends WooBeWoo_PF_Module {
 			'menu_order'    => (int) ( $parent ? $parent->get_menu_order( 'edit' ) : $product->get_menu_order( 'edit' ) ),
 			'author_id'     => (int) $post->post_author,
 			'title'         => mb_substr( (string) $post->post_title, 0, 191 ),
+			'sku'           => mb_substr( (string) $product->get_sku(), 0, 191 ),
 			'created'       => $created ? $created->date( 'Y-m-d H:i:s' ) : $post->post_date_gmt,
 			'modified'      => $modified ? $modified->date( 'Y-m-d H:i:s' ) : $post->post_modified_gmt,
 		);

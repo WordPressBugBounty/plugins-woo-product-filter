@@ -86,6 +86,12 @@ if ( ! is_array( $wbwCounts ) || ! isset( $wbwCounts['tax'] ) ) {
 	</div>
 </div>
 
+<?php
+// 4.1.3: the engine choice is for sites that ran 3.x, and for a filter already stored as classic.
+$wbwEngineChoice = ! is_callable( array( 'WooBeWoo_PF_Frontend4', 'classic_available' ) ) || WooBeWoo_PF_Frontend4::classic_available()
+	|| ( ! empty( $this->filter['id'] ) && 'legacy' === WooBeWoo_PF_Frontend4::stored_engine_of( (int) $this->filter['id'], $this->settings ) );
+?>
+<?php if ( $wbwEngineChoice ) : ?>
 <section class="wbw-engine" id="wpfEngineStripe" aria-labelledby="wpfEngineTitle" tabindex="-1">
 	<div class="wbw-engine__head">
 		<span class="wbw-engine__icon" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/></svg></span>
@@ -102,10 +108,14 @@ if ( ! is_array( $wbwCounts ) || ! isset( $wbwCounts['tax'] ) ) {
 				$wbwEngineSafe = ! empty( $wbwAnalysis['auto_ok'] );
 			}
 			?>
-			<button type="button" role="radio" aria-checked="false" data-engine="4"><strong><?php esc_html_e( 'New 4.0', 'woo-product-filter' ); ?></strong><span><?php echo $wbwEngineSafe ? esc_html__( 'Recommended', 'woo-product-filter' ) : esc_html__( 'Check what changes first', 'woo-product-filter' ); ?></span></button>
+			<?php $wbwClassicMode = is_callable( array( 'WooBeWoo_PF_Frontend4', 'classic_mode' ) ) && WooBeWoo_PF_Frontend4::classic_mode(); ?>
+			<button type="button" role="radio" aria-checked="false" data-engine="4"<?php echo $wbwClassicMode ? ' disabled aria-disabled="true"' : ''; ?>><strong><?php esc_html_e( 'New 4.0', 'woo-product-filter' ); ?></strong><span><?php echo $wbwEngineSafe ? esc_html__( 'Recommended', 'woo-product-filter' ) : esc_html__( 'Check what changes first', 'woo-product-filter' ); ?></span></button>
 			<button type="button" role="radio" aria-checked="false" data-engine="legacy"><strong><?php esc_html_e( 'Classic 3.x', 'woo-product-filter' ); ?></strong><span><?php esc_html_e( 'The old filter', 'woo-product-filter' ); ?></span></button>
 		</div>
 	</div>
+	<?php if ( $wbwClassicMode ) : ?>
+	<p class="wbw-engine__lead"><?php esc_html_e( 'Classic mode is on for this site, so every filter runs the classic 3.x engine. You can turn it off on the Filters screen.', 'woo-product-filter' ); ?></p>
+	<?php endif; ?>
 	<details class="wbw-engine__more">
 		<summary><?php esc_html_e( 'Which one should I pick?', 'woo-product-filter' ); ?></summary>
 		<ul>
@@ -115,6 +125,7 @@ if ( ! is_array( $wbwCounts ) || ! isset( $wbwCounts['tax'] ) ) {
 		</ul>
 	</details>
 </section>
+<?php endif; ?>
 
 <div class="wbw-cols" id="wpfBuilder">
 	<aside class="wbw-left" id="wpfBuilderBlocks" aria-label="<?php esc_attr_e( 'Blocks in this filter', 'woo-product-filter' ); ?>">

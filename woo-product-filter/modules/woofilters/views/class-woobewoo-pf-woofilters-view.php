@@ -234,6 +234,10 @@ class WooBeWoo_PF_Woofilters_View extends WooBeWoo_PF_View {
 		if ( ( ! isset( $main['frontend_engine'] ) || '' === $main['frontend_engine'] ) && class_exists( 'WooBeWoo_PF_Frontend4' ) ) {
 			$main['frontend_engine'] = WooBeWoo_PF_Frontend4::engine_of( $idIn, $settings );
 		}
+		// 4.1.3: Classic mode, the builder edits every filter as a classic one (and Save stores that).
+		if ( is_callable( array( 'WooBeWoo_PF_Frontend4', 'classic_mode' ) ) && WooBeWoo_PF_Frontend4::classic_mode() ) {
+			$main['frontend_engine'] = 'legacy';
+		}
 		$order    = empty( $main['filters']['order'] ) ? array() : WooBeWoo_PF_Utils::jsonDecode( $main['filters']['order'] );
 		$preselect = isset( $main['filters']['preselect'] ) ? $main['filters']['preselect'] : '';
 		unset( $main['filters'] );
@@ -646,7 +650,6 @@ class WooBeWoo_PF_Woofilters_View extends WooBeWoo_PF_View {
 				/* translators: %s: feature name */
 				'title'     => __( '%s comes with Pro', 'woo-product-filter' ),
 				'get'       => __( 'Get Pro', 'woo-product-filter' ),
-				'see'       => __( 'See everything in Pro', 'woo-product-filter' ),
 				'notNow'    => __( 'Not now', 'woo-product-filter' ),
 				'pill'      => __( 'Pro', 'woo-product-filter' ),
 				'blockText' => __( 'This block is part of Pro. Your filter keeps working without it.', 'woo-product-filter' ),

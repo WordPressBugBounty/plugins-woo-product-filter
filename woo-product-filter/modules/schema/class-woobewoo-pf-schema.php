@@ -387,7 +387,8 @@ class WooBeWoo_PF_Schema extends WooBeWoo_PF_Module {
 	}
 
 	public function printJsonLd() {
-		if ( $this->printed || ! $this->isFilteredArchive() ) {
+		// 4.1.3: Classic mode keeps the 3.x pages, which had no structured data from the filter.
+		if ( $this->printed || ! $this->isFilteredArchive() || ( is_callable( array( 'WooBeWoo_PF_Frontend4', 'classic_mode' ) ) && WooBeWoo_PF_Frontend4::classic_mode() ) ) {
 			return;
 		}
 		$this->printed = true;

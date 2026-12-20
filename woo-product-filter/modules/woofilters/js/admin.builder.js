@@ -224,6 +224,16 @@
 		if ( b.settings.f_wbw_style === 'chips' ) {
 			return 'chips';
 		}
+		// 4.1.3: a classic "Colors" block (PRO 3.x) is the PRO multi colour look when offered, else the Free swatches.
+		if ( legacy === 'colors' ) {
+			var offered = S.displayFor[ b.id ] || [];
+			if ( offered.indexOf( 'colors' ) >= 0 ) {
+				return 'colors';
+			}
+			if ( offered.indexOf( 'swatches' ) >= 0 ) {
+				return 'swatches';
+			}
+		}
 		if ( legacy === 'dropdown' || legacy === 'mul_dropdown' ) {
 			return 'dropdown';
 		}
@@ -339,11 +349,13 @@
 			text = el.getAttribute( 'data-pro-text' ) || '', m = document.createElement( 'div' );
 		m.className = 'wbw-pro-modal';
 		m.id = 'wbwProModal';
-		m.innerHTML = '<div class="wbw-pro-modal__box" role="dialog" aria-modal="true" aria-labelledby="wbwProModalTitle"><span class="wbw-kicker">' + esc( P.i18n.pill ) + '</span><h2 id="wbwProModalTitle">' + esc( P.i18n.title.replace( '%s', el.getAttribute( 'data-pro-title' ) || '' ) ) + '</h2>' + ( text ? '<p>' + esc( text ) + '</p>' : '' ) + '<p class="wbw-pro-modal__price">' + esc( P.from ) + '</p><p>' + esc( P.sites + ' ' + P.refund ) + '</p><div class="wbw-pro-modal__actions"><a class="wbw-btn wbw-btn--primary" href="' + esc( buy ) + '" target="_blank" rel="noopener">' + esc( P.i18n.get ) + '</a><a class="wbw-btn" href="' + esc( D.upgradeUrl ) + '" target="_blank" rel="noopener">' + esc( P.i18n.see ) + '</a><button type="button" class="wbw-btn wbw-btn--chip" data-pro-close="1">' + esc( P.i18n.notNow ) + '</button></div></div>';
+		// 4.1.3: two buttons of one size and shape (Get Pro, Not now); "See everything in Pro" is gone. The dialog
+		// itself takes the focus on open, so no focus ring sits on Get Pro until the keyboard moves to it.
+		m.innerHTML = '<div class="wbw-pro-modal__box" role="dialog" aria-modal="true" aria-labelledby="wbwProModalTitle" tabindex="-1"><span class="wbw-kicker">' + esc( P.i18n.pill ) + '</span><h2 id="wbwProModalTitle">' + esc( P.i18n.title.replace( '%s', el.getAttribute( 'data-pro-title' ) || '' ) ) + '</h2>' + ( text ? '<p>' + esc( text ) + '</p>' : '' ) + '<p class="wbw-pro-modal__price">' + esc( P.from ) + '</p><p>' + esc( P.sites + ' ' + P.refund ) + '</p><div class="wbw-pro-modal__actions"><a class="wbw-btn wbw-btn--primary" href="' + esc( buy ) + '" target="_blank" rel="noopener">' + esc( P.i18n.get ) + '</a><button type="button" class="wbw-btn" data-pro-close="1">' + esc( P.i18n.notNow ) + '</button></div></div>';
 		document.body.appendChild( m );
-		var first = m.querySelector( '.wbw-btn--primary' );
-		if ( first ) {
-			first.focus();
+		var box = m.querySelector( '.wbw-pro-modal__box' );
+		if ( box ) {
+			box.focus();
 		}
 	}
 	if ( P ) {
@@ -746,6 +758,9 @@
 			return '';
 		}
 		switch ( c.type ) {
+			case 'note':
+				// 4.1.3: text only (where a setting lives outside the builder).
+				return row( c.label, c.help, '' );
 			case 'switch':
 				var onV = typeof c.on !== 'undefined' ? c.on : '1', on = String( value ) === String( onV ) || ( onV === '1' && isOn( value ) );
 				return row( c.label, c.help, toggleHtml( on, attrs + ' data-type="switch" data-on="' + esc( onV ) + '" data-off="' + esc( typeof c.off !== 'undefined' ? c.off : '' ) + '"', c.label ) );
@@ -939,7 +954,8 @@
 			} );
 			box += '</div>' + ( picked.length ? '<button type="button" class="wbw-btn wbw-btn--xs" data-terms-clear="1">Show all again</button>' : '' );
 		}
-		return '<div class="wbw-row wbw-row--multi wbw-row--terms"><div class="wbw-row__text"><p class="wbw-row__title">Choices it shows</p><p class="wbw-row__help" data-terms-help="1">' + esc( termsHelp( picked.length ) ) + '</p></div><div class="wbw-terms">' + box + '</div></div>';
+		// 4.1.3: data-picked lets PRO's swatch editor list only these values.
+		return '<div class="wbw-row wbw-row--multi wbw-row--terms" data-picked="' + esc( picked.join( ',' ) ) + '"><div class="wbw-row__text"><p class="wbw-row__title">Choices it shows</p><p class="wbw-row__help" data-terms-help="1">' + esc( termsHelp( picked.length ) ) + '</p></div><div class="wbw-terms">' + box + '</div></div>';
 	}
 	function setPickedTerms( b, ids ) {
 		var v = ids.join( ',' );

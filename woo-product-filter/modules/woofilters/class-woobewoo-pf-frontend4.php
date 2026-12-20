@@ -6,7 +6,7 @@
  * the facet index, serves the JSON endpoint the vanilla JS talks to, hooks the WooCommerce loop for
  * "variations as products", runs the structural accessibility report and renders the WCAG badge shortcode.
  *
- * @version 4.0.0
+ * @version 4.1.3
  * @since   4.0.0
  *
  * @author woobewoo
@@ -56,7 +56,9 @@ class WooBeWoo_PF_Frontend4 {
 			}
 		}
 		WooBeWoo_PF_Index::boot();
-		WooBeWoo_PF_Bot_Cache::boot();
+		if ( ! self::classic_mode() ) {
+			WooBeWoo_PF_Bot_Cache::boot();
+		}
 		// 4.0.0: the block registry (also under WP-CLI and REST, where the woofilters module boots this early).
 		if ( ! class_exists( 'WooBeWoo_PF_Blocks' ) ) {
 			require_once WPF_MODULES_DIR . 'woofilters' . WPF_DS . 'class-woobewoo-pf-blocks.php';
@@ -113,7 +115,9 @@ class WooBeWoo_PF_Frontend4 {
 	public static function addonWrappers() {
 		return apply_filters(
 			'woobewoo_pf_frontend4_addon_wrappers',
-			array( '.eael-product-grid', '.eael-woo-product-gallery', '.hfe-woo-products-wrapper', '.uael-woo-products', '.uael-woocommerce', '.bdt-wc-products', '.bdt-ep-wc-products', '.bdt-wc-carousel', '.jet-woo-products', '.dipl_woo_products' )
+			// 4.1.3: Elementor Pro Loop Grid (product loop). Its cards come from a loop template and its page links are
+			// Elementor's own, so the whole widget is swapped from the filtered page (the classic engine handled it too).
+			array( 'div.elementor-widget[data-widget_type="loop-grid.product"]', '.eael-product-grid', '.eael-woo-product-gallery', '.hfe-woo-products-wrapper', '.uael-woo-products', '.uael-woocommerce', '.bdt-wc-products', '.bdt-ep-wc-products', '.bdt-wc-carousel', '.jet-woo-products', '.dipl_woo_products' )
 		);
 	}
 
@@ -288,7 +292,25 @@ class WooBeWoo_PF_Frontend4 {
 	}
 
 	/**
+	 * Gets translatable filter settings.
+	 *
+	 * @version 4.1.3
+	 * @since   4.1.3
+	 */
+	public static function get_translatable_settings() {
+		return array(
+			'filter_title',
+			'show_clean_button_word',
+			'apply_button_word',
+			'mobile_drawer_text',
+			'text_no_products'
+		);
+	}
+
+	/**
 	 * A typed filter level setting with the schema default.
+	 *
+	 * @version 4.1.3
 	 */
 	public static function setting( $settings, $key, $default = null ) {
 		$schema = self::schema();
@@ -297,10 +319,12 @@ class WooBeWoo_PF_Frontend4 {
 			$def['default'] = $default;
 		}
 		$s = ( isset( $settings['settings'] ) && is_array( $settings['settings'] ) ) ? $settings['settings'] : $settings;
-		if ( ! is_array( $s ) || ! array_key_exists( $key, $s ) ) {
-			return $def['default'];
+		$value = ( is_array( $s ) && array_key_exists( $key, $s ) ) ? self::cast( $s[ $key ], $def ) : $def['default'];
+
+		if ( in_array( $key, self::get_translatable_settings(), true ) && is_string( $value ) && '' !== $value  ) {
+			$value = woobewoo_pf_translate_string( $value );
 		}
-		return self::cast( $s[ $key ], $def );
+		return $value;
 	}
 
 	/**
@@ -349,9 +373,60 @@ class WooBeWoo_PF_Frontend4 {
 	}
 
 	/**
-	 * Storefront engine of a filter: 4 or legacy.
+	 * 4.1.3: Classic mode, one site-wide choice to keep the 3.x engine. Every filter runs the classic engine, new filters
+	 * are classic, and the 4.0 parts that work on their own (the index and its jobs, the storefront scripts, the bot copy,
+	 * the filtered-page structured data, the switch notices) stay off. Turned on and off in
+	 * WooBeWoo_PF_Engine_Migration (classicModeOn() / classicModeOff()).
+	 */
+	const CLASSIC_MODE_OPTION = 'wpf_classic_mode';
+
+	public static function classic_mode() {
+		return '1' === (string) get_option( self::CLASSIC_MODE_OPTION, '0' );
+	}
+
+	/**
+	 * Whether this site is offered the classic engine (4.1.3): only sites that ran 3.x, that is filters existed when
+	 * 4.x first ran, a filter was switched from Classic, Classic mode is on, or Pro 3.x is installed. A site that
+	 * started on 4.x gets the 4.0 engine only. A filter already stored as classic keeps that engine either way.
+	 * Unknown history (the marker is not written yet) keeps the choice.
+	 */
+	public static function classic_available() {
+		if ( self::classic_mode() ) {
+			return true;
+		}
+		$before    = get_option( 'wpf_filters_before_4', false );
+		$available = false === $before || ( is_array( $before ) && ! empty( $before ) );
+		if ( ! $available ) {
+			$snap      = get_option( 'wpf_engine_migration_snap', array() );
+			$available = ! empty( $snap );
+		}
+		if ( ! $available && class_exists( 'WooBeWoo_PF_Legacy_Compat' ) && method_exists( 'WooBeWoo_PF_Legacy_Compat', 'isLegacyPro' ) ) {
+			$available = WooBeWoo_PF_Legacy_Compat::isLegacyPro();
+		}
+		return (bool) apply_filters( 'woobewoo_pf_classic_available', $available );
+	}
+
+	/**
+	 * Engine a new filter or a draft gets when nothing is stored yet.
+	 */
+	public static function default_engine() {
+		return self::classic_mode() ? 'legacy' : '4';
+	}
+
+	/**
+	 * Storefront engine of a filter: 4 or legacy. Classic mode runs every filter on the classic engine.
 	 */
 	public static function engine_of( $id, $settings ) {
+		if ( self::classic_mode() ) {
+			return 'legacy';
+		}
+		return self::stored_engine_of( $id, $settings );
+	}
+
+	/**
+	 * Engine stored for a filter (or resolved for a row from 3.x), whatever Classic mode says.
+	 */
+	public static function stored_engine_of( $id, $settings ) {
 		$s = ( isset( $settings['settings'] ) && is_array( $settings['settings'] ) ) ? $settings['settings'] : (array) $settings;
 		if ( isset( $s['frontend_engine'] ) && '' !== $s['frontend_engine'] ) {
 			// 'classic' was the builder's option key in early 4.0 builds; both mean the 3.x engine.
@@ -403,6 +478,28 @@ class WooBeWoo_PF_Frontend4 {
 			}
 		}
 		return false;
+	}
+
+	/**
+	 * 4.1.3: does the request carry a 3.x attribute or taxonomy parameter whose name the 4.0 engine cannot read? The
+	 * 4.0 keys are Latin only (sanitize_key), so a classic block on an attribute with a non-Latin slug, such as
+	 * wpf_filter_מתכת, writes a name engine 4 drops: the product list stayed unfiltered while the box was ticked.
+	 * With classic filters on the site, such a request is left to the classic engine, which reads these names.
+	 */
+	public static function request_has_classic_only_params() {
+		static $has = null;
+		if ( null !== $has ) {
+			return $has;
+		}
+		$has = false;
+		foreach ( array_keys( isset( $_GET ) && is_array( $_GET ) ? $_GET : array() ) as $k ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+			$k = (string) $k;
+			if ( preg_match( '/^(pr_)?wpf_filter_/', $k ) && ! preg_match( '/^(pr_)?wpf_filter_[a-z0-9_-]+$/', $k ) && preg_match( '/^(pr_)?wpf_filter_[\p{L}\p{N}\p{M}_%-]+$/u', $k ) ) {
+				$has = true;
+				break;
+			}
+		}
+		return $has;
 	}
 
 	/**
@@ -529,7 +626,7 @@ class WooBeWoo_PF_Frontend4 {
 		// Drafts come from the 4.0 wizard and builder: engine 4 unless the draft says otherwise (the builder sends
 		// "legacy" for a filter made before 4.0).
 		if ( ! isset( $settings['settings']['frontend_engine'] ) || '' === (string) $settings['settings']['frontend_engine'] ) {
-			$settings['settings']['frontend_engine'] = '4';
+			$settings['settings']['frontend_engine'] = self::default_engine();
 		}
 		$setup    = WooBeWoo_PF_Frame::_()->getModule( 'setup' );
 		$pid      = ( $setup && method_exists( $setup->getModel(), 'previewId' ) ) ? (int) $setup->getModel()->previewId( $draftId ) : 900000000 + ( crc32( $draftId ) % 90000000 );
@@ -601,6 +698,11 @@ class WooBeWoo_PF_Frontend4 {
 	public static function display_type( $block, $kind, $mobile = false, $preset = '' ) {
 		$s = isset( $block['settings'] ) && is_array( $block['settings'] ) ? $block['settings'] : array();
 		$d = isset( $s['display_type'] ) ? sanitize_key( $s['display_type'] ) : '';
+		// 4.1.3: a block set to swatches on its own (classic "Colors", or its own Swatches style) keeps them under any
+		// filter wide look; before, the "Swatches" look turned a tag block into a tick box list.
+		if ( '' === $d && ( ( isset( $s['f_frontend_type'] ) && in_array( $s['f_frontend_type'], array( 'colors', 'swatches' ), true ) ) || ( isset( $s['f_wbw_style'] ) && 'swatches' === $s['f_wbw_style'] ) ) ) {
+			$d = 'swatches';
+		}
 		if ( '' === $d && 'terms' === $kind && $preset ) {
 			// The look preset decides the default display of attribute and taxonomy blocks.
 			$tax = WooBeWoo_PF_Query::block_taxonomy( $block );
@@ -908,6 +1010,14 @@ class WooBeWoo_PF_Frontend4 {
 	public static function active_filter( $wpQuery = null ) {
 		static $resolved = false;
 		static $found    = null;
+		// 4.1.3: Classic mode, no 4.0 filter drives any page.
+		if ( self::classic_mode() ) {
+			return null;
+		}
+		// 4.1.3: a 3.x parameter engine 4 cannot read (non-Latin attribute slug) goes to the classic filter that wrote it.
+		if ( self::has_legacy_filters() && self::request_has_classic_only_params() ) {
+			return apply_filters( 'woobewoo_pf_frontend4_active_filter', null, $wpQuery );
+		}
 		// A filter printed on the page itself (shortcode or block) drives that page's grids, e.g. a Product Collection
 		// or [products] beside it, before any filter whose display rules merely allow it here.
 		$onPage = self::page_filter();
@@ -1036,6 +1146,32 @@ class WooBeWoo_PF_Frontend4 {
 	}
 
 	/**
+	 * 4.1.3: "Always filter the whole catalogue" on a category (tag, attribute) page with something picked: the list
+	 * comes from the whole catalogue, as the live update shows it, so the archive's own term no longer narrows the main
+	 * query (it cut post__in back to the category on a load or reload). The page stays that archive: its template,
+	 * title and description come from the queried term, read before this (page_context()).
+	 */
+	public static function drop_archive_term( $q, $taxonomy ) {
+		$tx = get_taxonomy( $taxonomy );
+		if ( $tx && ! empty( $tx->query_var ) ) {
+			$q->set( $tx->query_var, '' );
+		}
+		if ( $q->get( 'taxonomy' ) === $taxonomy ) {
+			$q->set( 'taxonomy', '' );
+			$q->set( 'term', '' );
+		}
+		$tq = $q->get( 'tax_query' );
+		if ( is_array( $tq ) ) {
+			foreach ( $tq as $k => $clause ) {
+				if ( is_array( $clause ) && isset( $clause['taxonomy'] ) && $clause['taxonomy'] === $taxonomy ) {
+					unset( $tq[ $k ] );
+				}
+			}
+			$q->set( 'tax_query', $tq );
+		}
+	}
+
+	/**
 	 * Feed the main WooCommerce product query from the index.
 	 */
 	public static function onProductQuery( $q ) {
@@ -1061,6 +1197,9 @@ class WooBeWoo_PF_Frontend4 {
 		$q->set( 'orderby', 'post__in' );
 		$q->set( 'order', 'ASC' );
 		$q->set( 'wpf4', 1 );
+		if ( ! empty( $ctx['all_products'] ) && $ctx['taxonomy'] && $query->has_filters() ) {
+			self::drop_archive_term( $q, $ctx['taxonomy'] );
+		}
 		$per  = WooBeWoo_PF_Engine::per_page( (int) self::setting( $filter['settings'], 'count_product_shop' ) ); // 4.1.0: the filter's own count
 		if ( 'pages' !== $mode && $query->page > 1 ) {
 			$q->set( 'posts_per_page', $per * $query->page );
@@ -1158,6 +1297,10 @@ class WooBeWoo_PF_Frontend4 {
 			'ctx'      => $ctx,
 			'engine'   => $engine,
 		);
+		// 4.1.3: an index left incomplete heals from the storefront (throttled; after the page is sent).
+		if ( ! has_action( 'shutdown', array( 'WooBeWoo_PF_Index', 'storefront_check' ) ) && method_exists( 'WooBeWoo_PF_Index', 'storefront_check' ) ) {
+			add_action( 'shutdown', array( 'WooBeWoo_PF_Index', 'storefront_check' ), 20 );
+		}
 		if ( self::$loopHooked || ! $query->has_filters() ) {
 			return;
 		}
@@ -1308,11 +1451,15 @@ class WooBeWoo_PF_Frontend4 {
 	}
 
 	public static function hasVariationStockIndex( $has ) {
+		// Classic mode does not keep the index up to date: Pro reads stock from WooCommerce, as with Free 3.x.
+		if ( self::classic_mode() ) {
+			return (bool) $has;
+		}
 		return WooBeWoo_PF_Index::installed() ? true : (bool) $has;
 	}
 
 	public static function variationStockLookup( $result, $productId = 0, $attributes = array() ) {
-		if ( ! WooBeWoo_PF_Index::installed() || ! $productId ) {
+		if ( self::classic_mode() || ! WooBeWoo_PF_Index::installed() || ! $productId ) {
 			return $result;
 		}
 		$row = WooBeWoo_PF_Index::lookup_variation( (int) $productId, (array) $attributes );
@@ -1372,7 +1519,9 @@ class WooBeWoo_PF_Frontend4 {
 			$page     = $engine->ids( $query->page, $per, $query->sort, false );
 			$out['pages']       = (int) $page['pages'];
 			$out['per_page']    = $per;
+			$setup              = self::card_setup( $ctx );
 			$out['html']        = self::render_products( $page['ids'], $page, $filter );
+			self::card_setup_end( $setup );
 			$out['result_count_html'] = self::result_count_html( $page );
 			$out['pagination_html']   = 'pages' === $mode ? self::pagination_html( $query, $page, $base ) : '';
 			$out['has_more']    = $page['page'] < $page['pages'];
@@ -1595,6 +1744,108 @@ class WooBeWoo_PF_Frontend4 {
 		$site   = get_bloginfo( 'name' );
 		$parts  = array_filter( array( $labels ? implode( ', ', $labels ) : '', $page, $site ) );
 		return apply_filters( 'woobewoo_pf_frontend4_title', implode( ' – ', $parts ), $query, $filter, $ctx );
+	}
+
+	/**
+	 * 4.1.3: the live update renders cards in admin-ajax, where WordPress never fires `wp`. Themes that change the
+	 * product cards there (many add their card hooks on `wp`, behind is_shop() and the like) got plain WooCommerce cards
+	 * after a pick. The main query is set to the page the filter is on (conditionals only, no SQL) and the active
+	 * theme's own `wp` callbacks run once before the cards; plugins, WordPress and WooCommerce callbacks stay out.
+	 * `woobewoo_pf_frontend4_card_setup_hooks` (default array( 'wp' )) and `woobewoo_pf_frontend4_card_setup_callback`
+	 * (true/false per callback, with its file) widen or narrow that. Returns what card_setup_end() puts back.
+	 */
+	public static function card_setup( $ctx ) {
+		global $wp_filter;
+		static $done = false;
+		$saved = array( isset( $GLOBALS['wp_query'] ) ? $GLOBALS['wp_query'] : null, isset( $GLOBALS['wp_the_query'] ) ? $GLOBALS['wp_the_query'] : null );
+		if ( $done || ! wp_doing_ajax() ) {
+			return null;
+		}
+		$done = true;
+		$vars = array( 'post_type' => 'product' );
+		if ( ! empty( $ctx['taxonomy'] ) && ! empty( $ctx['term_id'] ) ) {
+			$term = get_term( (int) $ctx['term_id'], (string) $ctx['taxonomy'] );
+			$tx   = get_taxonomy( (string) $ctx['taxonomy'] );
+			if ( $term instanceof WP_Term && $tx && ! empty( $tx->query_var ) ) {
+				$vars = array( $tx->query_var => $term->slug );
+			}
+		} elseif ( isset( $ctx['search'] ) && '' !== (string) $ctx['search'] ) {
+			$vars['s'] = (string) $ctx['search'];
+		} elseif ( ! empty( $ctx['base'] ) && function_exists( 'wc_get_page_id' ) ) {
+			$pid = url_to_postid( (string) $ctx['base'] );
+			if ( $pid && (int) $pid !== (int) wc_get_page_id( 'shop' ) ) {
+				$vars = array( 'page_id' => (int) $pid );
+			}
+		}
+		$page = new WP_Query();
+		$page->parse_query( $vars );
+		$GLOBALS['wp_query']     = $page; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- put back by card_setup_end()
+		$GLOBALS['wp_the_query'] = $page; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- put back by card_setup_end()
+		$dirs = array_unique( array( trailingslashit( wp_normalize_path( get_stylesheet_directory() ) ), trailingslashit( wp_normalize_path( get_template_directory() ) ) ) );
+		$wp   = isset( $GLOBALS['wp'] ) ? $GLOBALS['wp'] : null;
+		ob_start();
+		foreach ( (array) apply_filters( 'woobewoo_pf_frontend4_card_setup_hooks', array( 'wp' ) ) as $hook ) {
+			if ( empty( $wp_filter[ $hook ] ) || ! is_object( $wp_filter[ $hook ] ) || empty( $wp_filter[ $hook ]->callbacks ) ) {
+				continue;
+			}
+			$byPriority = $wp_filter[ $hook ]->callbacks;
+			ksort( $byPriority, SORT_NUMERIC );
+			foreach ( $byPriority as $callbacks ) {
+				foreach ( $callbacks as $cb ) {
+					$file  = self::callback_file( $cb['function'] );
+					$theme = false;
+					foreach ( $dirs as $dir ) {
+						if ( '' !== $file && 0 === strpos( $file, $dir ) ) {
+							$theme = true;
+						}
+					}
+					if ( ! apply_filters( 'woobewoo_pf_frontend4_card_setup_callback', $theme, $cb['function'], $file, $hook ) ) {
+						continue;
+					}
+					try {
+						call_user_func_array( $cb['function'], array_slice( array( $wp ), 0, max( 0, (int) $cb['accepted_args'] ) ) );
+					} catch ( Throwable $e ) {
+						continue;
+					}
+				}
+			}
+		}
+		ob_end_clean();
+		return $saved;
+	}
+
+	/**
+	 * Puts back the main query card_setup() replaced.
+	 */
+	public static function card_setup_end( $saved ) {
+		if ( ! is_array( $saved ) ) {
+			return;
+		}
+		$GLOBALS['wp_query']     = $saved[0]; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- the value card_setup() found
+		$GLOBALS['wp_the_query'] = $saved[1]; // phpcs:ignore WordPress.WP.GlobalVariablesOverride.Prohibited -- the value card_setup() found
+	}
+
+	/**
+	 * File a hook callback is defined in ('' when unknown), with forward slashes.
+	 */
+	private static function callback_file( $fn ) {
+		try {
+			if ( is_array( $fn ) && isset( $fn[0], $fn[1] ) ) {
+				$r = new ReflectionMethod( $fn[0], $fn[1] );
+			} elseif ( is_string( $fn ) && false !== strpos( $fn, '::' ) ) {
+				$r = new ReflectionMethod( $fn );
+			} elseif ( $fn instanceof Closure || is_string( $fn ) ) {
+				$r = new ReflectionFunction( $fn );
+			} elseif ( is_object( $fn ) && method_exists( $fn, '__invoke' ) ) {
+				$r = new ReflectionMethod( $fn, '__invoke' );
+			} else {
+				return '';
+			}
+			$file = $r->getFileName();
+			return $file ? wp_normalize_path( $file ) : '';
+		} catch ( Throwable $e ) {
+			return '';
+		}
 	}
 
 	/**

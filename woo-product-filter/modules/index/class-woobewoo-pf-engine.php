@@ -24,7 +24,7 @@
  * currency and language; bumping the index version drops them. Counts of an earlier version are served while the
  * new ones are computed after the response (stale while revalidate).
  *
- * @version 4.0.0
+ * @version 4.1.3
  * @since   4.0.0
  *
  * @author woobewoo
@@ -65,6 +65,8 @@ class WooBeWoo_PF_Engine {
 	private $plainCounts = null;
 	/** @var string|null signature of the add-on SQL (woobewoo_pf_engine_extra_sql), part of every cache key */
 	private $extraSig = null;
+	/** @var WooBeWoo_PF_Engine|null 4.1.3: the same engine kept to the page's term, for the product list with nothing picked */
+	private $pageList = null;
 
 	public function __construct( WooBeWoo_PF_Query $query, $blocks = array(), $ctx = array() ) {
 		$this->query = $query;
@@ -1206,6 +1208,11 @@ class WooBeWoo_PF_Engine {
 		return $sort;
 	}
 
+	/**
+	 * order_sql.
+	 *
+	 * @version 4.1.3
+	 */
 	private function order_sql( $sort ) {
 		$sort = $sort ? $sort : 'default';
 		switch ( $sort ) {
@@ -1228,9 +1235,9 @@ class WooBeWoo_PF_Engine {
 			case 'title-desc':
 				return 'p.title DESC, p.product_id ASC';
 			case 'sku':
-				return 'p.product_id ASC';
+				return "p.sku ASC, p.product_id ASC";
 			case 'sku-desc':
-				return 'p.product_id DESC';
+				return "p.sku DESC, p.product_id ASC";
 		}
 		$custom = apply_filters( 'woobewoo_pf_engine_order_sql', '', $sort, $this );
 		if ( $custom ) {
@@ -1264,10 +1271,34 @@ class WooBeWoo_PF_Engine {
 	}
 
 	/**
+	 * 4.1.3: "Always filter the whole catalogue" with nothing picked (sort and page only): the product list stays the
+	 * page's own, as WooCommerce shows it on a load or reload of the same link (a category page lists its category).
+	 * Picks search the whole catalogue, and counts always come from it. Returns null when the list is this engine's.
+	 */
+	private function page_list() {
+		if ( empty( $this->ctx['all_products'] ) || ! $this->ctx['taxonomy'] || ! $this->ctx['term_id'] || $this->query->has_filters() ) {
+			return null;
+		}
+		if ( null === $this->pageList ) {
+			$e                      = clone $this;
+			$e->ctx['all_products'] = false;
+			$e->sets                = array();
+			$e->psets               = array();
+			$e->leafMode            = null;
+			$this->pageList         = $e;
+		}
+		return $this->pageList;
+	}
+
+	/**
 	 * Product ids for a page: array( ids, total, pages, page, per_page ).
 	 */
 	public function ids( $page = null, $per_page = null, $sort = null, $accumulate = false ) {
 		global $wpdb;
+		$own = $this->page_list();
+		if ( $own ) {
+			return $own->ids( $page, $per_page, $sort, $accumulate );
+		}
 		$page     = max( 1, (int) ( null === $page ? $this->query->page : $page ) );
 		$per_page = (int) ( null === $per_page ? self::per_page() : $per_page );
 		$per_page = $per_page > 0 ? $per_page : 12;
@@ -1302,6 +1333,10 @@ class WooBeWoo_PF_Engine {
 	 */
 	public function all_ids( $sort = null ) {
 		global $wpdb;
+		$own = $this->page_list();
+		if ( $own ) {
+			return $own->all_ids( $sort );
+		}
 		$sort   = null === $sort ? $this->query->sort : $sort;
 		$sort   = $this->sort_or_default( $sort );
 		$key    = $this->cache_key( 'all', array( $sort, md5( $this->order_sql( $sort ) ) ) );
@@ -1325,6 +1360,10 @@ class WooBeWoo_PF_Engine {
 	 */
 	public function count() {
 		global $wpdb;
+		$own = $this->page_list();
+		if ( $own ) {
+			return $own->count();
+		}
 		$key    = $this->cache_key( 'count' );
 		$cached = self::cache_get( $key );
 		if ( false !== $cached ) {
