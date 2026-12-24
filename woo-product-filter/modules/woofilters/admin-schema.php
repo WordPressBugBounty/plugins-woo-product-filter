@@ -127,7 +127,7 @@ class WooBeWoo_PF_Admin_Schema {
 			array( 'id' => 'filter_recount', 'group' => 'basics', 'scope' => 'main', 'key' => 'filter_recount', 'type' => 'switch', 'label' => __( 'Update the counts as shoppers pick', 'woo-product-filter' ), 'help' => __( 'Choices that would lead to zero products are hidden or greyed out.', 'woo-product-filter' ) ),
 			array( 'id' => 'show_clean_button', 'group' => 'basics', 'scope' => 'main', 'key' => 'show_clean_button', 'type' => 'switch', 'label' => __( 'Add a "Clear all" button', 'woo-product-filter' ), 'help' => __( 'One tap removes every pick.', 'woo-product-filter' ) ),
 			array( 'id' => 'remember_filters', 'engine4Only' => true, 'group' => 'basics', 'scope' => 'main', 'key' => 'remember_filters', 'type' => 'switch', 'label' => __( 'Remember the last filters', 'woo-product-filter' ), 'help' => __( 'Next visit: "You filtered by size 42 last time. Use it again?" Saved on the shopper\'s device only.', 'woo-product-filter' ) ),
-			array( 'id' => 'variations_as_products', 'group' => 'basics', 'scope' => 'main', 'key' => 'variations_as_products', 'type' => 'switch', 'label' => __( 'Show each variation as its own product', 'woo-product-filter' ), 'help' => __( 'A red 42 and a blue 42 become two cards in the grid.', 'woo-product-filter' ) ),
+			array( 'id' => 'variations_as_products', 'group' => 'basics', 'scope' => 'main', 'key' => 'variations_as_products', 'type' => 'switch', 'label' => __( 'Show each variation as its own product', 'woo-product-filter' ), 'help' => __( 'Classic engine: a red 42 and a blue 42 become two cards in the grid. 4.0 engine: one card per product, with the photo and price of the variation that matches the picks.', 'woo-product-filter' ) ), // 4.1.4 (Zendesk 40200): the 4.0 engine keeps one card per product
 			array( 'id' => 'open_matching_variation', 'engine4Only' => true, 'group' => 'basics', 'scope' => 'main', 'key' => 'open_matching_variation', 'type' => 'switch', 'label' => __( 'Open the matching variation', 'woo-product-filter' ), 'help' => __( 'Shoppers who picked size 42 land on the product with 42 already chosen.', 'woo-product-filter' ) ),
 			array( 'id' => 'sizes_left_badge', 'engine4Only' => true, 'group' => 'basics', 'scope' => 'main', 'key' => 'sizes_left_badge', 'type' => 'switch', 'label' => __( 'Show "only 2 left" on low stock', 'woo-product-filter' ), 'help' => __( 'A small badge on choices that are nearly sold out.', 'woo-product-filter' ) ),
 			array( 'id' => 'sizes_left_threshold', 'engine4Only' => true, 'group' => 'basics', 'scope' => 'main', 'key' => 'sizes_left_threshold', 'type' => 'number', 'label' => __( 'Low stock means fewer than', 'woo-product-filter' ), 'help' => __( 'Items left before the badge shows.', 'woo-product-filter' ), 'default' => '3' ),
@@ -488,7 +488,79 @@ class WooBeWoo_PF_Admin_Schema {
 		}
 		$schema['displayFor']['wpfPriceRange']   = self::displayTypesFor( 'wpfPriceRange' );
 		$schema['displayFor']['wpfPerfectBrand'] = self::displayTypesFor( 'wpfPerfectBrand' );
+		if ( ! WooBeWoo_PF_Frame::_()->isPro() ) {
+			$schema = self::withoutMoved( $schema );
+		}
 		return self::flagEngines( apply_filters( 'woobewoo_pf_admin_schema', $schema, $settings ) );
+	}
+
+	/**
+	 * 4.1.4: settings that were Pro in 3.x, became free in 4.0 and are Pro again. Without Pro the builder leaves them out
+	 * and lists them in a locked "More options" card (WooBeWoo_PF_Woofilters_View::builderProMoments()); Pro runs them.
+	 *
+	 * @since 4.1.4
+	 */
+	public static function moved() {
+		return array(
+			'controls' => array( 'variations_as_products', 'open_matching_variation', 'mobile_drawer', 'mobile_drawer_text', 'mobile_drawer_results', 'mobile_drawer_chips', 'mobile_drawer_always' ),
+			'groups'   => array( 'finder' ),
+			'main'     => array( 'show_chips', 'display_selected_params', 'mobile_drawer', 'mobile_drawer_text', 'mobile_drawer_results', 'mobile_drawer_chips', 'mobile_drawer_always', 'variations_as_products', 'open_matching_variation', 'display_product_variations', 'finder', 'only_one_filter_open', 'filter_loader_icon_color', 'filter_loader_icon_name', 'filter_loader_icon_number', 'loader_settings_to_all_filters' ),
+			'block'    => array( 'f_multi_collapsible', 'f_collapse_level', 'f_default_sortby', 'f_hidden_sortby', 'f_show_images', 'f_images_width', 'f_images_height', 'f_hide_checkboxes' ),
+			// f_dropdown_search stays free on Attribute and Tags (free in 3.x there).
+			'search'   => array( 'wpfCategory', 'wpfAuthor' ),
+			'looks'    => array( 'chips', 'squares', 'swatches', 'toggle' ),
+			'blocks'   => array( 'wpfBrand', 'wpfPerPage' ),
+		);
+	}
+
+	/**
+	 * The schema without the moved settings (free plugin alone).
+	 *
+	 * @since 4.1.4
+	 */
+	public static function withoutMoved( $schema ) {
+		$m = self::moved();
+		foreach ( $schema['controls'] as $i => $c ) {
+			if ( in_array( $c['id'], $m['controls'], true ) || ( isset( $c['group'] ) && in_array( $c['group'], $m['groups'], true ) ) ) {
+				unset( $schema['controls'][ $i ] );
+				continue;
+			}
+			if ( 'wbw_style' === $c['id'] && isset( $c['options'] ) ) {
+				$schema['controls'][ $i ]['options'] = array_diff_key( $c['options'], array_flip( array( 'chips', 'swatches' ) ) );
+			}
+			if ( 'mobile_overrides_layout' === $c['id'] && isset( $c['options'] ) ) {
+				unset( $schema['controls'][ $i ]['options']['accordion'] );
+				$schema['controls'][ $i ]['default'] = 'stacked';
+			}
+		}
+		$schema['controls'] = array_values( $schema['controls'] );
+		foreach ( $m['main'] as $key ) {
+			unset( $schema['mainKeys'][ $key ] );
+		}
+		foreach ( $m['block'] as $key ) {
+			unset( $schema['blockKeys'][ $key ] );
+		}
+		foreach ( array( 'f_dropdown_search', 'f_dropdown_search_text' ) as $key ) {
+			if ( isset( $schema['blockKeys'][ $key ]['blocks'] ) ) {
+				$schema['blockKeys'][ $key ]['blocks'] = array_values( array_diff( $schema['blockKeys'][ $key ]['blocks'], $m['search'] ) );
+			}
+		}
+		foreach ( $schema['displayFor'] as $b => $types ) {
+			$left = array_values( array_diff( (array) $types, $m['looks'] ) );
+			$schema['displayFor'][ $b ] = $left ? $left : array( 'list' );
+		}
+		foreach ( $m['blocks'] as $b ) {
+			if ( isset( $schema['blockCards'][ $b ] ) ) {
+				$schema['blockCards'][ $b ]['pro'] = true;
+			}
+		}
+		$schema['moved'] = array(
+			'main'   => $m['main'],
+			'block'  => array_merge( $m['block'], array( 'f_dropdown_search', 'f_dropdown_search_text' ) ),
+			'search' => $m['search'],
+			'blocks' => $m['blocks'],
+		);
+		return $schema;
 	}
 
 	/**
@@ -498,7 +570,7 @@ class WooBeWoo_PF_Admin_Schema {
 	public static function engine4Keys() {
 		return array(
 			'main'  => array( 'frontend_engine', 'wbw_placement', 'display_on_page', 'display_for', 'display_page_list', 'display_cat_list', 'display_child_cat', 'display_pwb_list', 'display_on_page_shortcode', 'hide_without_products', 'filter_width', 'filter_width_in', 'css_editor', 'js_editor', 'plainwords_enable', 'plainwords_placeholder', 'finder', 'mobile_overrides', 'text_no_products' ),
-			'block' => array( 'f_enable_title_mobile', 'f_title', 'f_stock_statuses[in]', 'f_stock_statuses[out]', 'f_stock_statuses[on]', 'f_search_label', 'f_colors_terms', 'f_custom_meta_field', 'f_meta_key', 'f_search_logic', 'f_range_display', 'f_range_step', 'f_search_by_title', 'f_search_by_content', 'f_search_by_excerpt', 'f_search_by_meta_sku', 'f_search_by_tax_categories', 'f_search_by_tax_tags', 'f_search_by_perfect_brand', 'f_search_by_attributes', 'f_search_by_attributes_list', 'f_search_by_meta_fields', 'f_search_by_meta_fields_list', 'f_meta_match', 'f_query_logic', 'f_search_only_by_full_word', 'f_frontend_type', 'mobile_display_type', 'f_customfield_', 'f_mlist', 'f_exclude_terms' ),
+			'block' => array( 'f_enable_title_mobile', 'f_title', 'f_stock_statuses[in]', 'f_stock_statuses[out]', 'f_stock_statuses[on]', 'f_search_label', 'f_colors_terms', 'f_custom_meta_field', 'f_meta_key', 'f_search_logic', 'f_range_display', 'f_range_step', 'f_search_by_title', 'f_search_by_content', 'f_search_by_excerpt', 'f_search_by_meta_sku', 'f_search_by_tax_categories', 'f_search_by_tax_tags', 'f_search_by_perfect_brand', 'f_search_by_attributes', 'f_search_by_attributes_list', 'f_search_by_meta_fields', 'f_search_by_meta_fields_list', 'f_meta_match', 'f_query_logic', 'f_search_only_by_full_word', 'f_frontend_type', 'mobile_display_type', 'f_customfield_', 'f_mlist', 'f_exclude_terms', 'f_show_all_slider_attributes' ),
 		);
 	}
 

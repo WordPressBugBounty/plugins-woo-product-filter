@@ -21,7 +21,7 @@
  *   $vars = WooBeWoo_PF_Query::to_params( $q );         // canonical query vars array
  *   $url  = $q->to_url( $base );                       // filtered through `woobewoo_pf_filter_url` for pretty paths
  *
- * @version 4.1.3
+ * @version 4.1.4
  * @since   4.0.0
  *
  * @author woobewoo
@@ -118,7 +118,8 @@ class WooBeWoo_PF_Query {
 			// 4.0.1: no square brackets in visitor values, so text printed back by the filter (chips, search box, data
 			// attributes) is never read as a shortcode when a block's output goes through the_content. Entity encoding
 			// would not hold: core's unescape_invalid_shortcodes() and wp_kses() turn entities back into "[".
-			$raw = trim( str_replace( array( '[', ']' ), '', (string) $raw ) );
+			// 4.1.4: in any form, character references included (no_brackets()).
+			$raw = trim( self::no_brackets( $raw ) );
 			if ( '' === $raw ) {
 				continue;
 			}
@@ -133,8 +134,12 @@ class WooBeWoo_PF_Query {
 				$q->add_legacy( 'tag', self::ids_or_slugs_to_slugs( $raw, 'product_tag' ), self::position( $m, 1 ), null, $raw );
 				continue;
 			}
-			if ( preg_match( '/^(pr_)?wpf_filter_(pwb|brand|product_brand)(?:_(\d+))?$/', $key, $m ) ) {
-				$q->add_legacy( 'brand', self::ids_or_slugs_to_slugs( $raw, taxonomy_exists( 'product_brand' ) ? 'product_brand' : 'pwb-brand' ), self::position( $m, 3 ), null, $raw );
+			// 4.1.4 (Zendesk 40291): Perfect Brands keys (wpf_filter_pwb_<n>, wpf_filter_pwb_list_<n>) hold pwb-brand term
+			// ids; they were looked up in WooCommerce's own product_brand whenever that exists (WooCommerce 9.6+), so
+			// they matched nothing, and "_list" was not read at all.
+			if ( preg_match( '/^(pr_)?wpf_filter_(pwb|brand|product_brand)(_list)?(?:_(\d+))?$/', $key, $m ) ) {
+				$tax = ( 'pwb' === $m[2] && taxonomy_exists( 'pwb-brand' ) ) || ! taxonomy_exists( 'product_brand' ) ? 'pwb-brand' : 'product_brand';
+				$q->add_legacy( 'brand', self::ids_or_slugs_to_slugs( $raw, $tax ), self::position( $m, 4 ), null, $raw );
 				continue;
 			}
 			if ( preg_match( '/^(pr_)?wpf_filter_([a-z0-9_-]+?)(?:_(\d+))?$/', $key, $m ) ) {
@@ -197,7 +202,7 @@ class WooBeWoo_PF_Query {
 				continue;
 			}
 			if ( 'wpf_search' === $key || 'wpf_text' === $key ) {
-				$q->q = sanitize_text_field( $raw );
+				$q->q = self::clean_text( $raw ); // 4.1.4: white space collapsed, one cache key per text
 				continue;
 			}
 			// 4.1.0: wpf_<key>_logic=and keeps a 3.x "a,b" (every value) link apart from the block's own setting;
@@ -239,7 +244,7 @@ class WooBeWoo_PF_Query {
 					$q->page = max( 1, (int) $raw );
 					break;
 				case 'q':
-					$q->q = sanitize_text_field( $raw );
+					$q->q = self::clean_text( $raw ); // 4.1.4
 					break;
 				default:
 					$name = sanitize_key( $name );
@@ -253,7 +258,7 @@ class WooBeWoo_PF_Query {
 						break;
 					}
 					if ( self::is_text_key( $name ) ) {
-						$q->text[ $name ] = sanitize_text_field( $raw );
+						$q->text[ $name ] = self::clean_text( $raw ); // 4.1.4
 						break;
 					}
 					$tax = self::taxonomy_for_key( $name );
@@ -433,7 +438,7 @@ class WooBeWoo_PF_Query {
 		}
 		$path = preg_replace( '#/page/\d+/?$#', '/', $path );
 		// 4.0.1: the address is printed in markup WordPress may run a second shortcode pass over, so no brackets.
-		$path = str_replace( array( '[', ']' ), '', $path );
+		$path = self::no_brackets( $path );
 		$qs   = (string) wp_parse_url( $uri, PHP_URL_QUERY );
 		$keep = array();
 		if ( '' !== $qs ) {
@@ -488,6 +493,50 @@ class WooBeWoo_PF_Query {
 			}
 		}
 		return false;
+	}
+
+	/**
+	 * 4.1.4: text a visitor typed (search box, custom field text, the search page term) as the engine searches and
+	 * caches it: sanitized, white space collapsed (squash_space()).
+	 *
+	 * @since 4.1.4
+	 */
+	public static function clean_text( $raw ) {
+		return self::squash_space( sanitize_text_field( (string) $raw ) );
+	}
+
+	/**
+	 * 4.1.4: a visitor value with no square bracket in any form, for text the filter prints back (search box, chips,
+	 * data attributes, the page address) into markup that WordPress may run do_shortcode() over again. Character
+	 * references are decoded first, so "&#91;", "&#091;", "&#x5B;" or "&lsqb;" cannot come back as "[" in wp_kses()
+	 * or in core's unescape_invalid_shortcodes() (Patchstack, Dec 2026: before, only the literal "[" and "]" were
+	 * removed). Up to five rounds ("&amp;#91;" too); a bracket reference still left after them is removed as well.
+	 *
+	 * @since 4.1.4
+	 */
+	public static function no_brackets( $raw ) {
+		$s = (string) $raw;
+		for ( $i = 0; $i < 5 && false !== strpos( $s, '&' ); $i++ ) {
+			$d = html_entity_decode( $s, ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+			if ( $d === $s ) {
+				break;
+			}
+			$s = $d;
+		}
+		$s = (string) preg_replace( '/&(?:#0*(?:91|93)|#x0*5[bd]|lsqb|rsqb|lbrack|rbrack);?/i', '', $s );
+		return str_replace( array( '[', ']' ), '', $s );
+	}
+
+	/**
+	 * 4.1.4: every run of white space (non-breaking and other Unicode spaces too) as one space, trimmed. Nothing else
+	 * changes, so the text searched and the text a cache key is made of stay the same.
+	 *
+	 * @since 4.1.4
+	 */
+	public static function squash_space( $text ) {
+		$text = (string) $text;
+		$out  = preg_replace( '/[\s\x{00A0}\x{1680}\x{2000}-\x{200A}\x{202F}\x{205F}\x{3000}]+/u', ' ', $text );
+		return trim( null === $out ? $text : $out );
 	}
 
 	/**

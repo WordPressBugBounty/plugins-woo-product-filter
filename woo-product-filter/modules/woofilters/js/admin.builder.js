@@ -302,6 +302,27 @@
 	   D.pro is null when Pro is active. Locked looks, locked rows and Pro block cards open one dialog with the
 	   price line and a button to the pricing page; nothing is taken away from Free. */
 	var P = D.isPro ? null : D.pro, proReturn = null;
+	// 4.1.4: settings and blocks that are Pro again (admin-schema.php moved()). Their saved values stay untouched.
+	var MOVED = ( ! D.isPro && S.moved ) ? S.moved : null;
+	function movedKey( key, blockId ) {
+		if ( ! MOVED ) {
+			return false;
+		}
+		if ( ! blockId ) {
+			return MOVED.main.indexOf( key ) >= 0 || MOVED.main.indexOf( String( key ).replace( /\[.*$/, '' ) ) >= 0;
+		}
+		if ( key === 'f_dropdown_search' || key === 'f_dropdown_search_text' ) {
+			return MOVED.search.indexOf( blockId ) >= 0;
+		}
+		return MOVED.block.indexOf( key ) >= 0;
+	}
+	function movedBlockHtml( b ) {
+		if ( ! MOVED || MOVED.blocks.indexOf( b.id ) < 0 || ! P ) {
+			return '';
+		}
+		var t = ( P.i18n.movedBlock || '' ).replace( '%s', blockName( b ) );
+		return '<div class="wbw-card wbw-card--pro"><span class="wbw-kicker">' + esc( P.i18n.pill ) + '</span><p class="wbw-muted">' + esc( t ) + '</p><button type="button" class="wbw-btn wbw-btn--small"' + proAttrs( 'block_' + b.id, blockName( b ), P.i18n.blockText ) + '>' + esc( P.i18n.get ) + '</button></div>';
+	}
 	function proPill() {
 		return P ? '<span class="wbw-pro-pill">' + esc( P.i18n.pill ) + '</span>' : ' · Pro';
 	}
@@ -749,12 +770,31 @@
 		}
 		return '<div class="wbw-row--engine-off"' + tip + '>' + note + h + '</div>';
 	}
+	/* 4.1.4: `show_if` {key, is, default}: a control for one value of another setting (the Colors type's column and row layouts). */
+	function showIfFits( c, obj ) {
+		if ( ! c.show_if || ! c.show_if.key ) {
+			return true;
+		}
+		var v = getPath( obj, c.show_if.key );
+		if ( typeof v === 'undefined' || v === null || v === '' ) {
+			v = typeof c.show_if.default !== 'undefined' ? c.show_if.default : '';
+		}
+		return String( v ) === String( c.show_if.is );
+	}
+	function showIfKey( key ) {
+		return S.controls.some( function ( c ) {
+			return c.show_if && c.show_if.key === key;
+		} );
+	}
 	function controlHtmlInner( c, scope, obj, uid ) {
 		var value = getPath( obj, c.key ), attrs = 'data-scope="' + scope + '" data-key="' + esc( c.key ) + '" data-cid="' + esc( c.id ) + '"';
 		if ( typeof value === 'undefined' || value === null ) {
 			value = typeof c.default !== 'undefined' ? c.default : '';
 		}
 		if ( c.show_when && ! isOn( getPath( obj, c.show_when ) ) ) {
+			return '';
+		}
+		if ( ! showIfFits( c, obj ) ) {
 			return '';
 		}
 		switch ( c.type ) {
@@ -823,12 +863,16 @@
 	}
 
 	function renderFinder() {
-		var f = state.main.finder, h = '<div class="wbw-card"><span class="wbw-kicker">Step by step finder</span>';
+		var f = state.main.finder, h = '<div class="wbw-card"><span class="wbw-kicker">Step by step finder</span>', any = false;
 		S.controls.forEach( function ( c ) {
 			if ( c.scope === 'main' && c.group === 'finder' && c.type !== 'finder_steps' ) {
 				h += controlHtml( c, 'main', state.main );
+				any = true;
 			}
 		} );
+		if ( ! any ) {
+			return ''; // 4.1.4: the finder is Pro again; the "More options" card lists it.
+		}
 		if ( isOn( f.enabled ) ) {
 			var ids = ( f.steps || [] ).filter( function ( id ) {
 				return state.order.some( function ( b ) {
@@ -872,7 +916,7 @@
 		} );
 		Object.keys( S.mainKeys ).forEach( function ( key ) {
 			var def = S.mainKeys[ key ];
-			if ( shown[ key ] || def.type === 'hidden' || key === 'frontend_engine' ) {
+			if ( shown[ key ] || def.type === 'hidden' || key === 'frontend_engine' || movedKey( key ) ) {
 				return; // frontend_engine: the Filter engine stripe above the columns
 			}
 			var sec = def.section || 'other', c = { id: 'adv_' + key, key: key, type: def.type, label: def.label, help: def.help, options: def.options, mono: def.mono, default: def.default, classicOnly: def.classicOnly, engine4Only: def.engine4Only };
@@ -968,7 +1012,13 @@
 		var html = '', shown = {}, cur = currentDisplayType( b ), isOff = ( b.settings.f_enable === false || b.settings.f_enable === '' );
 		// 4.1.0: "Switch off" and "Remove" sit on the card header, not inside Advanced.
 		html += '<div class="wbw-card"><div class="wbw-block-head"><div><h2 class="wbw-h2">' + esc( blockName( b ) ) + '</h2><p class="wbw-block-meta">' + esc( blockMeta( b ) ) + '</p></div>';
-		html += '<div class="wbw-block-head__actions"><button type="button" class="wbw-btn wbw-btn--small" data-block-toggle="1">' + ( isOff ? 'Switch on' : 'Switch off' ) + '</button><button type="button" class="wbw-btn wbw-btn--small wbw-btn--danger" data-remove="1">Remove</button></div></div><span class="wbw-kicker">Basics</span>';
+		html += '<div class="wbw-block-head__actions"><button type="button" class="wbw-btn wbw-btn--small" data-block-toggle="1">' + ( isOff ? 'Switch on' : 'Switch off' ) + '</button><button type="button" class="wbw-btn wbw-btn--small wbw-btn--danger" data-remove="1">Remove</button></div></div>';
+		if ( movedBlockHtml( b ) ) {
+			// 4.1.4: a Pro block in a filter without Pro: the note and Remove only; its settings stay as saved.
+			mid.innerHTML = html + '</div>' + movedBlockHtml( b );
+			return;
+		}
+		html += '<span class="wbw-kicker">Basics</span>';
 		S.controls.forEach( function ( c ) {
 			if ( c.scope === 'block' && c.group === 'basics' && ( ! c.blocks || c.blocks.indexOf( b.id ) >= 0 ) && ! lookFits( c, cur ) ) {
 				shown[ c.key ] = true; // not for this look: not under Advanced either
@@ -1037,7 +1087,7 @@
 		}
 		Object.keys( S.blockKeys ).forEach( function ( key ) {
 			var def = S.blockKeys[ key ];
-			if ( shown[ key ] || def.type === 'hidden' || ( def.blocks && def.blocks.indexOf( b.id ) < 0 ) || ! lookFits( def, cur ) ) {
+			if ( shown[ key ] || def.type === 'hidden' || ( def.blocks && def.blocks.indexOf( b.id ) < 0 ) || ! lookFits( def, cur ) || movedKey( key, b.id ) ) {
 				return;
 			}
 			if ( key === 'f_enable_title_mobile' ) {
@@ -1046,7 +1096,7 @@
 			addAdv( { id: 'adv_' + key, key: key, type: def.type, label: def.label, help: def.help, options: def.options, default: def.default, classicOnly: def.classicOnly, engine4Only: def.engine4Only } );
 		} );
 		Object.keys( b.settings ).forEach( function ( key ) {
-			if ( ! S.blockKeys[ key ] && ! shown[ key ] && key.indexOf( 'f_' ) === 0 && typeof b.settings[ key ] !== 'object' ) {
+			if ( ! S.blockKeys[ key ] && ! shown[ key ] && key.indexOf( 'f_' ) === 0 && typeof b.settings[ key ] !== 'object' && ! movedKey( key, b.id ) ) {
 				addAdv( { id: 'adv_' + key, key: key, type: 'text', label: key.replace( /^f_/, '' ).replace( /_/g, ' ' ), classicOnly: ( S.engine4BlockKeys || [] ).length > 0 && ( S.engine4BlockKeys || [] ).indexOf( key ) < 0 } );
 			}
 		} );
@@ -1211,6 +1261,8 @@
 				renderBlockPanel( b );
 			} else if ( el.getAttribute( 'data-key' ) === 'frontend_engine' ) {
 				render(); // the engine decides which controls work
+			} else if ( showIfKey( el.getAttribute( 'data-key' ) ) ) {
+				render(); // e.g. the Colors layout shows its own spacing and columns
 			} else if ( el.getAttribute( 'data-scope' ) === 'block' ) {
 				renderLeft(); // the spec line and the "Added" state of the cards follow the block's settings
 			}
@@ -1697,10 +1749,13 @@
 				state.dirty = false;
 				stateTag.textContent = T.saved;
 				stateTag.className = 'wbw-tag wbw-tag--pass';
+				// 4.1.4: the count the server keeps (a save adds 0-2 versions, the list stops at 30) and its translated label.
 				var hist = document.querySelector( '.wpfHistoryOpen' );
-				if ( hist ) {
-					D.versions = ( D.versions || 0 ) + 1;
-					hist.textContent = 'History (' + D.versions + ')';
+				if ( hist && typeof res.data.versions !== 'undefined' ) {
+					D.versions = parseInt( res.data.versions, 10 ) || 0;
+					if ( res.data.historyLabel ) {
+						hist.textContent = res.data.historyLabel;
+					}
 				}
 				document.dispatchEvent( new CustomEvent( 'wpfBuilderSaved', { detail: res.data } ) );
 			} else {

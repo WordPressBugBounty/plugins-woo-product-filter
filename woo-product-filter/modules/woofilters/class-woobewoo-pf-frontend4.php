@@ -35,11 +35,10 @@ class WooBeWoo_PF_Frontend4 {
 	}
 	private static $schema  = null;
 	private static $booted  = false;
-	private static $loopHooked = false;
+
 	private static $assetsDone = false;
 	/** 4.1.1: tokens of the filter roots rendered in this request (root_token()). */
 	private static $rootTokens = array();
-	private static $variationCache = array();
 
 	/* ------------------------------------------------------------------ boot */
 
@@ -69,6 +68,27 @@ class WooBeWoo_PF_Frontend4 {
 			require_once WPF_MODULES_DIR . 'woofilters' . WPF_DS . 'class-woobewoo-pf-engine-migration.php';
 		}
 		WooBeWoo_PF_Engine_Migration::boot();
+
+		// 4.1.4: settings that moved back to Pro: one notice with a free claim, for stores that used them.
+		if ( is_admin() ) {
+			if ( ! class_exists( 'WooBeWoo_PF_Legacy_Claim' ) ) {
+				require_once WPF_MODULES_DIR . 'woofilters' . WPF_DS . 'class-woobewoo-pf-legacy-claim.php';
+			}
+			WooBeWoo_PF_Legacy_Claim::boot();
+		}
+
+		// 4.1.4: FiboSearch on the search results page: its matches are the page's products, as in the Classic engine.
+		if ( ! class_exists( 'WooBeWoo_PF_Fibosearch' ) ) {
+			require_once WPF_MODULES_DIR . 'woofilters' . WPF_DS . 'class-woobewoo-pf-fibosearch.php';
+		}
+		WooBeWoo_PF_Fibosearch::boot();
+
+		// 4.1.4: Advanced Woo Search on its search results page: its matches are the page's products, and a loaded
+		// filtered page shows the engine's answer (Advanced Woo Search renders that page itself).
+		if ( ! class_exists( 'WooBeWoo_PF_Aws' ) ) {
+			require_once WPF_MODULES_DIR . 'woofilters' . WPF_DS . 'class-woobewoo-pf-aws.php';
+		}
+		WooBeWoo_PF_Aws::boot();
 
 		// Page-builder product grids (Essential Addons, Ultimate Addons, Element Pack, JetWooBuilder, Divi Plus...):
 		// their own WP_Query gets the engine's ids, on the page and in their load-more / pagination AJAX calls.
@@ -650,6 +670,15 @@ class WooBeWoo_PF_Frontend4 {
 			if ( empty( $block['id'] ) ) {
 				continue;
 			}
+			/**
+			 * 4.1.4: whether a block is drawn. The Brand block is Pro again (as before 4.0): Pro allows it; without Pro
+			 * it is left out and the rest of the filter works.
+			 *
+			 * @since 4.1.4
+			 */
+			if ( ! apply_filters( 'woobewoo_pf_frontend4_block_allowed', 'wpfBrand' !== $block['id'], $block ) ) {
+				continue;
+			}
 			$enabled = self::block_setting( $block, 'f_enable' );
 			if ( ! $enabled ) {
 				continue;
@@ -748,7 +777,16 @@ class WooBeWoo_PF_Frontend4 {
 					break;
 			}
 		}
-		$allowed = array( 'list', 'dropdown', 'chips', 'swatches', 'squares', 'slider', 'toggle', 'range_list' );
+		/**
+		 * 4.1.4: the looks a block may have. Chips, squares, swatches and the toggle are Pro again (as before 4.0):
+		 * Pro adds them here; without Pro such a block falls back to the tick box list (stock, sale, featured too).
+		 *
+		 * @since 4.1.4
+		 * @param string[] $allowed Display types.
+		 * @param array    $block   The block.
+		 * @param string   $kind    Its kind.
+		 */
+		$allowed = (array) apply_filters( 'woobewoo_pf_frontend4_display_types', array( 'list', 'dropdown', 'slider', 'range_list' ), $block, $kind );
 		if ( ! in_array( $d, $allowed, true ) ) {
 			$d = '';
 		}
@@ -763,7 +801,7 @@ class WooBeWoo_PF_Frontend4 {
 				break;
 			case 'sale':
 			case 'featured':
-				$d = 'toggle';
+				$d = in_array( 'toggle', $allowed, true ) ? 'toggle' : 'list';
 				break;
 			case 'stock':
 				$d = in_array( $d, array( 'list', 'dropdown', 'chips', 'toggle' ), true ) ? $d : 'list';
@@ -781,6 +819,10 @@ class WooBeWoo_PF_Frontend4 {
 			default:
 				// A registered block offers its own display types; the first one is its default.
 				$displays = class_exists( 'WooBeWoo_PF_Blocks' ) && ! empty( $block['id'] ) ? WooBeWoo_PF_Blocks::displays( $block['id'] ) : null;
+				if ( $displays ) {
+					$displays = array_values( array_intersect( $displays, $allowed ) );
+					$displays = $displays ? $displays : array( 'list' );
+				}
 				if ( $displays ) {
 					$d = in_array( $d, $displays, true ) ? $d : $displays[0];
 				} elseif ( '' === $d ) {
@@ -861,8 +903,10 @@ class WooBeWoo_PF_Frontend4 {
 				$ctx['term_id']  = (int) $obj->term_id;
 				$ctx['title']    = $obj->name;
 			}
-			$s = $q->get( 's' );
-			if ( is_string( $s ) && '' !== $s ) {
+			// 4.1.4: cleaned as the JSON endpoint cleans it (sanitize_context()), so the page and its live updates share
+			// cache keys; also when a search plugin (FiboSearch) emptied `s` to run the search itself (search_term()).
+			$s = self::search_term( $q );
+			if ( '' !== $s ) {
 				$ctx['search'] = $s;
 			}
 		}
@@ -872,9 +916,27 @@ class WooBeWoo_PF_Frontend4 {
 		// 4.0.1: the search text, title and base are printed in markup WordPress may run a second shortcode pass
 		// over (block templates, the_content), so no brackets, as in WooBeWoo_PF_Query::from_params().
 		foreach ( array( 'search', 'title', 'base' ) as $key ) {
-			$ctx[ $key ] = str_replace( array( '[', ']' ), '', (string) $ctx[ $key ] );
+			$ctx[ $key ] = WooBeWoo_PF_Query::no_brackets( $ctx[ $key ] ); // 4.1.4: character references too
 		}
 		return apply_filters( 'woobewoo_pf_frontend4_context', $ctx, $settings );
+	}
+
+	/**
+	 * 4.1.4: the search page term of a query, cleaned like all typed text (WooBeWoo_PF_Query::clean_text(), no
+	 * brackets): its `s`, or on a search page whose `s` a search plugin emptied to run the search itself (FiboSearch
+	 * before its rollback), the term the request asked for.
+	 *
+	 * @since 4.1.4
+	 */
+	public static function search_term( $q ) {
+		if ( ! $q || ! is_object( $q ) || ! method_exists( $q, 'get' ) ) {
+			return '';
+		}
+		$s = $q->get( 's' );
+		if ( ( ! is_string( $s ) || '' === $s ) && method_exists( $q, 'is_search' ) && $q->is_search() && isset( $q->query ) && is_array( $q->query ) && isset( $q->query['s'] ) ) {
+			$s = $q->query['s'];
+		}
+		return is_scalar( $s ) ? WooBeWoo_PF_Query::clean_text( WooBeWoo_PF_Query::no_brackets( $s ) ) : '';
 	}
 
 	/**
@@ -896,8 +958,8 @@ class WooBeWoo_PF_Frontend4 {
 			$ctx['taxonomy'] = sanitize_key( $in['taxonomy'] );
 			$ctx['term_id']  = (int) $in['term_id'];
 		}
-		if ( ! empty( $in['search'] ) ) {
-			$ctx['search'] = sanitize_text_field( (string) $in['search'] );
+		if ( ! empty( $in['search'] ) && is_scalar( $in['search'] ) ) {
+			$ctx['search'] = WooBeWoo_PF_Query::clean_text( (string) $in['search'] ); // 4.1.4: as page_context() reads it
 		}
 		if ( ! empty( $in['base'] ) ) {
 			$base = esc_url_raw( (string) $in['base'] );
@@ -913,7 +975,7 @@ class WooBeWoo_PF_Frontend4 {
 			}
 		}
 		foreach ( array( 'search', 'title', 'base' ) as $key ) {
-			$ctx[ $key ] = str_replace( array( '[', ']' ), '', (string) $ctx[ $key ] );
+			$ctx[ $key ] = WooBeWoo_PF_Query::no_brackets( $ctx[ $key ] ); // 4.1.4: character references too
 		}
 		return $ctx;
 	}
@@ -965,9 +1027,21 @@ class WooBeWoo_PF_Frontend4 {
 			'term_id'                => (int) $ctx['term_id'],
 			'search'                 => $ctx['search'],
 			'all_products'           => ! empty( $ctx['all_products'] ),
-			'variations_as_products' => (bool) self::setting( $filter['settings'], 'variations_as_products' ),
+			// 4.1.4: "Show each variation as its own product" is Pro again (as before 4.0): Pro answers.
+			'variations_as_products' => (bool) apply_filters( 'woobewoo_pf_engine_variations_as_products', false, $filter['settings'] ),
 			'default_sort'           => self::default_sort( $filter['settings'], $blocks ), // 4.1.0
+			// 4.1.4: out of stock products last under every sort; PRO answers from its Sort by block setting.
+			'stock_first'            => (bool) apply_filters( 'woobewoo_pf_engine_stock_first', false, $filter['settings'], $blocks ),
 		);
+		// 4.1.4: a search plugin may answer the search page term with product ids (woobewoo_pf_search_page_ids, e.g.
+		// FiboSearch through WooBeWoo_PF_Fibosearch): they become the base set and the engine's own LIKE on the term
+		// is dropped, so results and counts are the plugin's matches (3.x did the same for FiboSearch).
+		$searchIds = self::search_page_ids( (string) $ectx['search'], $ctx );
+		if ( is_array( $searchIds ) ) {
+			$ectx['include']     = $searchIds ? $searchIds : array( 0 );
+			$ectx['search_term'] = $ectx['search'];
+			$ectx['search']      = '';
+		}
 		$ectx   = apply_filters( 'woobewoo_pf_frontend4_engine_context', $ectx, $filter, $ctx );
 		// 4.1.0: the normalized blocks go in as they are (unique keys, block positions for 3.x links).
 		$engine = new WooBeWoo_PF_Engine( $query, $blocks, $ectx );
@@ -982,23 +1056,45 @@ class WooBeWoo_PF_Frontend4 {
 	}
 
 	/**
+	 * 4.1.4: product ids a search plugin found for the search page term, or null for the engine's own search.
+	 *
+	 * Filter `woobewoo_pf_search_page_ids` ( null|array $ids, string $term, array $ctx ): return product ids (parents,
+	 * in the plugin's relevance order) to use them as the search page's result set, an empty array for "nothing
+	 * matches"; leave null to keep the built-in search of the name and descriptions. Runs on the page and in the JSON
+	 * endpoint (no main query there: an adapter keeps its ids per term, see WooBeWoo_PF_Fibosearch).
+	 *
+	 * @since 4.1.4
+	 *
+	 * @param string $term The search page term (cleaned, WooBeWoo_PF_Query::clean_text()).
+	 * @param array  $ctx  Page context (page_context() / sanitize_context()).
+	 * @return int[]|null
+	 */
+	public static function search_page_ids( $term, $ctx = array() ) {
+		if ( '' === (string) $term ) {
+			return null;
+		}
+		$ids = apply_filters( 'woobewoo_pf_search_page_ids', null, (string) $term, (array) $ctx );
+		if ( ! is_array( $ids ) ) {
+			return null;
+		}
+		return array_values( array_unique( array_filter( array_map( 'absint', $ids ) ) ) );
+	}
+
+	/**
 	 * 4.1.0: the sort a filter starts with when the link names none, as 3.x did: a Sort by block's preset ("Start
 	 * sorted by", f_default_sortby + f_hidden_sortby) first, else "Sort results by name after filtering"
 	 * (sort_by_title). '' = WooCommerce order. Applied by the engine (ctx default_sort) and preselected by the view.
 	 */
 	public static function default_sort( $settings, $blocks = null ) {
 		$blocks = null === $blocks ? self::blocks( $settings ) : $blocks;
-		foreach ( (array) $blocks as $b ) {
-			if ( empty( $b['kind'] ) || 'sort' !== $b['kind'] || empty( $b['block'] ) ) {
-				continue;
-			}
-			if ( ! self::block_setting( $b['block'], 'f_default_sortby' ) ) {
-				continue;
-			}
-			$v = sanitize_key( (string) self::block_setting( $b['block'], 'f_hidden_sortby', 'default' ) );
-			if ( '' !== $v && 'default' !== $v && in_array( $v, WooBeWoo_PF_Query::SORTS, true ) ) {
-				return $v;
-			}
+		/**
+		 * 4.1.4: a Sort by block's starting sort is Pro again (as before 4.0); Pro answers here. '' = none.
+		 *
+		 * @since 4.1.4
+		 */
+		$v = sanitize_key( (string) apply_filters( 'woobewoo_pf_engine_default_sort', '', $settings, $blocks ) );
+		if ( '' !== $v && in_array( $v, WooBeWoo_PF_Query::SORTS, true ) ) {
+			return $v;
 		}
 		return self::setting( $settings, 'sort_by_title' ) ? 'title' : '';
 	}
@@ -1172,12 +1268,30 @@ class WooBeWoo_PF_Frontend4 {
 	}
 
 	/**
+	 * 4.1.4: the main query onProductQuery() ran on: array( query, base => its post__in before our first run, set =>
+	 * the post__in we put there, null while we put none ). See reapply_main_query() and post_in_added_later().
+	 *
+	 * @var array|null
+	 */
+	private static $mainPostIn = null;
+
+	/**
 	 * Feed the main WooCommerce product query from the index.
+	 *
+	 * @version 4.1.4
 	 */
 	public static function onProductQuery( $q ) {
 		$filter = self::active_filter( $q );
 		if ( ! $filter ) {
 			return;
+		}
+		if ( ! self::$mainPostIn || self::$mainPostIn['query'] !== $q ) {
+			$base             = $q->get( 'post__in' );
+			self::$mainPostIn = array(
+				'query' => $q,
+				'base'  => is_array( $base ) ? $base : array(),
+				'set'   => null,
+			);
 		}
 		$query = WooBeWoo_PF_Query::from_request();
 		$ctx   = self::page_context( $filter['settings'], $q );
@@ -1190,13 +1304,29 @@ class WooBeWoo_PF_Frontend4 {
 				$q->set( 'posts_per_page', WooBeWoo_PF_Engine::per_page( (int) self::setting( $filter['settings'], 'count_product_shop' ) ) * $query->page );
 				$q->set( 'paged', 1 );
 			}
+			// 4.1.4: "Products in stock come first" also on the page as WooCommerce lists it (nothing picked yet).
+			self::stock_first_on( $q, $eng );
 			return;
 		}
 		$ids = $eng->all_ids( $query->sort );
-		$q->set( 'post__in', $ids ? $ids : array( 0 ) );
+		// 4.1.4: a post__in another plugin set before us narrows our answer instead of being overwritten (as the add-on
+		// grids do); our own answer of an earlier run on this query is not such a restriction.
+		$have = $q->get( 'post__in' );
+		if ( null !== self::$mainPostIn['set'] && $have === self::$mainPostIn['set'] ) {
+			$have = self::$mainPostIn['base'];
+		}
+		if ( ! empty( $have ) && is_array( $have ) ) {
+			$ids = array_values( array_intersect( array_map( 'intval', (array) $ids ), array_map( 'intval', $have ) ) );
+		}
+		$ids = $ids ? $ids : array( 0 );
+		$q->set( 'post__in', $ids );
+		self::$mainPostIn['set'] = $ids;
 		$q->set( 'orderby', 'post__in' );
 		$q->set( 'order', 'ASC' );
 		$q->set( 'wpf4', 1 );
+		// 4.1.4: WooCommerce's own sort clauses (price, popularity, rating) replace the post__in order on a sorted
+		// page, so "Products in stock come first" goes in front of whatever ORDER BY the query ends with.
+		self::stock_first_on( $q, $eng );
 		if ( ! empty( $ctx['all_products'] ) && $ctx['taxonomy'] && $query->has_filters() ) {
 			self::drop_archive_term( $q, $ctx['taxonomy'] );
 		}
@@ -1224,6 +1354,80 @@ class WooBeWoo_PF_Frontend4 {
 			}
 			$q->set( 'meta_query', $meta );
 		}
+	}
+
+	/**
+	 * 4.1.4: the WooCommerce product query that gets "Products in stock come first" while nothing is picked.
+	 *
+	 * @var WP_Query|null
+	 */
+	private static $stockFirstQuery = null;
+
+	/**
+	 * 4.1.4: marks the main product query for stock_first_clauses() when the filter's engine has stock_first.
+	 */
+	private static function stock_first_on( $q, $eng ) {
+		if ( empty( $eng->ctx['stock_first'] ) ) {
+			return;
+		}
+		self::$stockFirstQuery = $q;
+		if ( ! has_filter( 'posts_clauses', array( __CLASS__, 'stock_first_clauses' ) ) ) {
+			add_filter( 'posts_clauses', array( __CLASS__, 'stock_first_clauses' ), 999999, 2 );
+		}
+	}
+
+	/**
+	 * posts_clauses (4.1.4): out of stock products last on the main product query marked in onProductQuery(), in
+	 * front of the query's own order (stock from WooCommerce's product lookup table; on backorder counts as in stock).
+	 */
+	public static function stock_first_clauses( $clauses, $q ) {
+		if ( null === self::$stockFirstQuery || $q !== self::$stockFirstQuery ) {
+			return $clauses;
+		}
+		global $wpdb;
+		$lookup              = isset( $wpdb->wc_product_meta_lookup ) ? $wpdb->wc_product_meta_lookup : $wpdb->prefix . 'wc_product_meta_lookup';
+		$clauses['join']    .= " LEFT JOIN {$lookup} wpf4_sf ON wpf4_sf.product_id = {$wpdb->posts}.ID";
+		$order               = trim( (string) $clauses['orderby'] );
+		$clauses['orderby'] = "(wpf4_sf.stock_status = 'outofstock') ASC" . ( '' !== $order ? ', ' . $order : '' );
+		return $clauses;
+	}
+
+	/**
+	 * 4.1.4: run onProductQuery() again on the main query once a later pre_get_posts hook changed what it searches (the
+	 * FiboSearch adapter: FiboSearch finds its ids after WooCommerce's product query ran). The post__in we set goes back
+	 * to what it was before our first run, so the new answer is neither cut by our old one nor by the plugin's list.
+	 * Returns false when onProductQuery() never ran on this query.
+	 *
+	 * @since 4.1.4
+	 */
+	public static function reapply_main_query( $q ) {
+		if ( ! self::$mainPostIn || self::$mainPostIn['query'] !== $q ) {
+			return false;
+		}
+		if ( null !== self::$mainPostIn['set'] ) {
+			$q->set( 'post__in', self::$mainPostIn['base'] );
+			self::$mainPostIn['set'] = null;
+		}
+		self::onProductQuery( $q );
+		return true;
+	}
+
+	/**
+	 * 4.1.4: product ids a later pre_get_posts hook put into the main query's post__in after onProductQuery() left it
+	 * alone (nothing picked), e.g. a search plugin's results; an empty array when post__in is unchanged, or when we set
+	 * it ourselves (then a later list may already be cut by ours, so it is not read).
+	 *
+	 * @since 4.1.4
+	 */
+	public static function post_in_added_later( $q ) {
+		if ( ! self::$mainPostIn || self::$mainPostIn['query'] !== $q || null !== self::$mainPostIn['set'] ) {
+			return array();
+		}
+		$have = $q->get( 'post__in' );
+		if ( ! is_array( $have ) || ! $have || $have === self::$mainPostIn['base'] ) {
+			return array();
+		}
+		return array_values( array_unique( array_filter( array_map( 'absint', $have ) ) ) );
 	}
 
 	public static function isFiltered( $filtered ) {
@@ -1301,153 +1505,29 @@ class WooBeWoo_PF_Frontend4 {
 		if ( ! has_action( 'shutdown', array( 'WooBeWoo_PF_Index', 'storefront_check' ) ) && method_exists( 'WooBeWoo_PF_Index', 'storefront_check' ) ) {
 			add_action( 'shutdown', array( 'WooBeWoo_PF_Index', 'storefront_check' ), 20 );
 		}
-		if ( self::$loopHooked || ! $query->has_filters() ) {
+		if ( ! $query->has_filters() ) {
 			return;
 		}
-		$vap = self::setting( $filter['settings'], 'variations_as_products' );
-		if ( ! $vap ) {
-			return;
-		}
-		self::$loopHooked = true;
-		add_filter( 'woocommerce_product_get_image', array( __CLASS__, 'loopImage' ), 20, 6 );
-		add_filter( 'woocommerce_get_price_html', array( __CLASS__, 'loopPriceHtml' ), 20, 2 );
-		if ( self::setting( $filter['settings'], 'open_matching_variation' ) ) {
-			add_filter( 'woocommerce_loop_product_link', array( __CLASS__, 'loopLink' ), 20, 2 );
-		}
-		if ( self::setting( $filter['settings'], 'sizes_left_badge' ) ) {
-			add_action( 'woocommerce_after_shop_loop_item_title', array( __CLASS__, 'loopBadge' ), 15 );
-		}
+		/**
+		 * 4.1.4: a filtered request starts. "Show each variation as its own product" is Pro again (as before 4.0):
+		 * Pro adds its product loop hooks here (and removes them on woobewoo_pf_frontend4_end_request).
+		 *
+		 * @since 4.1.4
+		 */
+		do_action( 'woobewoo_pf_frontend4_begin_request', $filter, $query, $ctx, $engine );
 	}
 
 	public static function end_request() {
-		if ( self::$loopHooked ) {
-			remove_filter( 'woocommerce_product_get_image', array( __CLASS__, 'loopImage' ), 20 );
-			remove_filter( 'woocommerce_get_price_html', array( __CLASS__, 'loopPriceHtml' ), 20 );
-			remove_filter( 'woocommerce_loop_product_link', array( __CLASS__, 'loopLink' ), 20 );
-			remove_action( 'woocommerce_after_shop_loop_item_title', array( __CLASS__, 'loopBadge' ), 15 );
-			self::$loopHooked = false;
-		}
+		do_action( 'woobewoo_pf_frontend4_end_request' );
 	}
 
 	/**
-	 * The matching variation (WC object + index row) for a product in the loop, cached per request.
+	 * 4.1.4: the request being drawn (filter, settings, query, ctx, engine), or null. For add-ons' loop hooks.
+	 *
+	 * @since 4.1.4
 	 */
-	public static function matching_variation( $product ) {
-		if ( ! self::$current || ! $product instanceof WC_Product || ! $product->is_type( 'variable' ) ) {
-			return null;
-		}
-		$pid = $product->get_id();
-		if ( array_key_exists( $pid, self::$variationCache ) ) {
-			return self::$variationCache[ $pid ];
-		}
-		$row = self::$current['engine']->matching_variation( $pid );
-		$out = null;
-		if ( $row && ! empty( $row['variation_id'] ) ) {
-			$v = wc_get_product( $row['variation_id'] );
-			if ( $v ) {
-				$out = array(
-					'row'    => $row,
-					'object' => $v,
-				);
-			}
-		}
-		self::$variationCache[ $pid ] = $out;
-		return $out;
-	}
-
-	public static function loopImage( $image, $product, $size = 'woocommerce_thumbnail', $attr = array(), $placeholder = true, $orig = '' ) {
-		if ( ! in_the_loop() && ! wp_doing_ajax() ) {
-			return $image;
-		}
-		$m = self::matching_variation( $product );
-		if ( $m && $m['object']->get_image_id() ) {
-			return $m['object']->get_image( $size, $attr, $placeholder );
-		}
-		return $image;
-	}
-
-	public static function loopPriceHtml( $html, $product ) {
-		if ( ! in_the_loop() && ! wp_doing_ajax() ) {
-			return $html;
-		}
-		$m = self::matching_variation( $product );
-		if ( $m ) {
-			remove_filter( 'woocommerce_get_price_html', array( __CLASS__, 'loopPriceHtml' ), 20 );
-			$html = $m['object']->get_price_html();
-			add_filter( 'woocommerce_get_price_html', array( __CLASS__, 'loopPriceHtml' ), 20, 2 );
-		}
-		return $html;
-	}
-
-	public static function loopLink( $link, $product ) {
-		$m = self::matching_variation( $product );
-		if ( $m ) {
-			$args = array();
-			foreach ( $m['object']->get_attributes() as $tax => $slug ) {
-				if ( '' !== $slug ) {
-					$args[ 'attribute_' . $tax ] = $slug;
-				}
-			}
-			if ( $args ) {
-				$link = add_query_arg( array_map( 'rawurlencode', $args ), $link );
-			}
-		}
-		return $link;
-	}
-
-	/**
-	 * "Only 2 left in 42" / "In stock in 42" on the result card, from the index.
-	 */
-	public static function loopBadge() {
-		global $product;
-		if ( ! self::$current || ! $product instanceof WC_Product ) {
-			return;
-		}
-		$m = self::matching_variation( $product );
-		if ( ! $m ) {
-			return;
-		}
-		$row       = $m['row'];
-		$threshold = (int) self::setting( self::$current['settings'], 'sizes_left_threshold' );
-		$label     = self::picked_attribute_label( $m['object'] );
-		if ( 'outofstock' === $row['stock_status'] ) {
-			/* translators: %s: variation label (for example "size 42") */
-			$text = $label ? sprintf( __( 'Sold out in %s', 'woo-product-filter' ), $label ) : __( 'Sold out', 'woo-product-filter' );
-			$tone = 'critical';
-		} elseif ( null !== $row['stock_qty'] && $row['stock_qty'] <= $threshold && 'instock' === $row['stock_status'] ) {
-			/* translators: 1: number of items left in stock, 2: variation label; and %d: number of items left in stock */
-			$text = $label ? sprintf( _n( 'Only %1$d left in %2$s', 'Only %1$d left in %2$s', (int) $row['stock_qty'], 'woo-product-filter' ), (int) $row['stock_qty'], $label ) : sprintf( _n( 'Only %d left', 'Only %d left', (int) $row['stock_qty'], 'woo-product-filter' ), (int) $row['stock_qty'] );
-			$tone = 'partial';
-		} else {
-			/* translators: %s: variation label (for example "size 42") */
-			$text = $label ? sprintf( __( 'In stock in %s', 'woo-product-filter' ), $label ) : __( 'In stock', 'woo-product-filter' );
-			$tone = 'passed';
-		}
-		echo '<span class="wpf4-badge wpf4-badge--' . esc_attr( $tone ) . '">' . esc_html( $text ) . '</span>';
-	}
-
-	/**
-	 * "42" or "42, Red": the picked attribute values the variation matches.
-	 */
-	private static function picked_attribute_label( $variation ) {
-		if ( ! self::$current ) {
-			return '';
-		}
-		$parts = array();
-		foreach ( $variation->get_attributes() as $tax => $slug ) {
-			if ( '' === $slug || 0 !== strpos( $tax, 'pa_' ) ) {
-				continue;
-			}
-			$key = WooBeWoo_PF_Query::key_for_taxonomy( $tax );
-			if ( empty( self::$current['query']->terms[ $key ] ) ) {
-				continue;
-			}
-			$term = get_term_by( 'slug', $slug, $tax );
-			if ( $term && ! is_wp_error( $term ) ) {
-				$parts[] = $term->name;
-			}
-		}
-		return implode( ', ', $parts );
+	public static function current() {
+		return self::$current;
 	}
 
 	public static function hasVariationStockIndex( $has ) {
@@ -1469,7 +1549,9 @@ class WooBeWoo_PF_Frontend4 {
 	/* ------------------------------------------------------------------ JSON endpoint */
 
 	/**
-	 * GET admin-ajax.php?action=woobewoo_pf_query&filter=ID&wpf_...=&ctx={json}[&facets_only=1][&title=]
+	 * GET admin-ajax.php?action=woobewoo_pf_query&filter=ID&wpf_...=&wpf4c={base64url json}[&facets_only=1][&title=]
+	 * (4.1.4: wpf4c; the plain JSON ctx={json} of older pages is still read). Also as POST with the same fields, which the
+	 * script sends when a firewall answers the GET with its own 403 page.
 	 * Public, read only, no cookies needed; cacheable by full page caches.
 	 */
 	public static function ajaxQuery() {
@@ -1479,7 +1561,17 @@ class WooBeWoo_PF_Frontend4 {
 		}
 		$filterRaw = isset( $get['filter'] ) ? sanitize_text_field( (string) $get['filter'] ) : '';
 		$filter    = '' !== $filterRaw ? self::filter( ctype_digit( $filterRaw ) ? (int) $filterRaw : $filterRaw ) : null;
-		$ctx       = self::sanitize_context( isset( $get['ctx'] ) ? $get['ctx'] : array() );
+		// 4.1.4: the storefront script sends the context as base64url JSON (wpf4c): the 5G firewall rules answer 403 to
+		// JSON in a query string. The plain JSON "ctx" is still read without a valid wpf4c (pages cached before 4.1.4).
+		$ctxRaw = isset( $get['ctx'] ) ? $get['ctx'] : array();
+		if ( isset( $get['wpf4c'] ) && is_string( $get['wpf4c'] ) && preg_match( '/^[A-Za-z0-9_-]{1,4000}$/', $get['wpf4c'] ) ) {
+			$b64     = strtr( $get['wpf4c'], '-_', '+/' );
+			$decoded = base64_decode( $b64 . str_repeat( '=', ( 4 - strlen( $b64 ) % 4 ) % 4 ), true ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_decode -- base64url transport of the page context JSON.
+			if ( false !== $decoded ) {
+				$ctxRaw = $decoded;
+			}
+		}
+		$ctx = self::sanitize_context( $ctxRaw );
 		// 4.1.0 (4.0.2 audit follow-up): the endpoint answered any filter id. It now answers a request that carries the
 		// page key printed with the filter (data-ctx "k"), i.e. one from a page that shows it; the saved filters of a
 		// shop are not listable by number from outside. One answer for "no such filter", "Classic filter" and "wrong
@@ -2005,7 +2097,8 @@ class WooBeWoo_PF_Frontend4 {
 		$ver  = defined( 'WPF_VERSION' ) ? WPF_VERSION : self::VERSION;
 		wp_enqueue_style( 'woobewoo-pf-frontend-4', $path . 'css/frontend-4/filter.css', array(), $ver );
 		$deps = array();
-		foreach ( array( 'slider', 'swatches', 'drawer', 'finder', 'bar' ) as $m ) {
+		// 4.1.4: the drawer and the finder scripts are Pro again (woobewoo_pf_frontend4_enqueue).
+		foreach ( array( 'slider', 'swatches', 'bar' ) as $m ) {
 			wp_enqueue_script( 'woobewoo-pf-frontend-4-' . $m, $path . 'js/frontend-4/' . $m . '.js', array(), $ver, true );
 			$deps[] = 'woobewoo-pf-frontend-4-' . $m;
 		}
@@ -2272,7 +2365,7 @@ class WooBeWoo_PF_Frontend4 {
 
 		// 6. Dialog (drawer and finder) labelled, focus trap markers present.
 		$dialogs = $xp->query( '//*[@role="dialog"]' );
-		$dialogOk = $dialogs->length > 0;
+		$dialogOk = true; // 4.1.4: no dialog (the drawer and the finder are Pro) is not a failure.
 		foreach ( $dialogs as $d ) {
 			if ( ! $d->hasAttribute( 'aria-modal' ) || ! ( $d->hasAttribute( 'aria-label' ) || $d->hasAttribute( 'aria-labelledby' ) ) ) {
 				$dialogOk = false;

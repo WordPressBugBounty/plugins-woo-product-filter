@@ -24,7 +24,7 @@
  * currency and language; bumping the index version drops them. Counts of an earlier version are served while the
  * new ones are computed after the response (stale while revalidate).
  *
- * @version 4.1.3
+ * @version 4.1.4
  * @since   4.0.0
  *
  * @author woobewoo
@@ -36,6 +36,8 @@ class WooBeWoo_PF_Engine {
 
 	const CACHE_GROUP = 'wpf4';
 	const CACHE_TTL   = 12 * HOUR_IN_SECONDS;
+	// 4.1.4: raised when the engine's answers change for the same index (new matching rules), so cached ones go.
+	const CODE_REV    = 4; // 3: search results pages count "Search results only" products, not "Shop only" ones; 4: the search page term matches every word, not the phrase (40291)
 
 	/** @var WooBeWoo_PF_Query */
 	public $query;
@@ -67,6 +69,8 @@ class WooBeWoo_PF_Engine {
 	private $extraSig = null;
 	/** @var WooBeWoo_PF_Engine|null 4.1.3: the same engine kept to the page's term, for the product list with nothing picked */
 	private $pageList = null;
+	/** @var array 4.1.4: text search id lists of this request by cache key, shared by every engine of the request (text_ids_cond()) */
+	private static $textIds = array();
 
 	public function __construct( WooBeWoo_PF_Query $query, $blocks = array(), $ctx = array() ) {
 		$this->query = $query;
@@ -81,6 +85,7 @@ class WooBeWoo_PF_Engine {
 				'all_products'           => false,
 				'variations_as_products' => false,
 				'default_sort'           => '', // 4.1.0: the sort when the link names none (a Sort by block's preset, sort_by_title)
+				'stock_first'            => false, // 4.1.4: out of stock products last under every sort (woobewoo_pf_engine_stock_first)
 				'include'                => array(),
 				'exclude'                => array(), // phpcs:ignore WordPressVIPMinimum.Performance.WPQueryParams.PostNotIn_exclude -- engine argument, resolved against the index tables, not a WP_Query parameter
 				'currency'               => WooBeWoo_PF_Index::active_currency(),
@@ -223,14 +228,16 @@ class WooBeWoo_PF_Engine {
 				array(
 					$what,
 					(int) $this->ctx['filter_id'],
-					$this->query->params_without_page(),
+					$this->key_params(), // 4.1.4: typed text lowercased, so "Oak" and "oak" share entries
 					'ids' === $what ? (int) $this->query->page : 0,
 					WooBeWoo_PF_Index::version(),
+					self::CODE_REV, // 4.1.4: answers cached by older code (40450 leaf rows) are not reused
 					$this->ctx['currency'],
 					$this->ctx['lang'],
 					$this->ctx['taxonomy'],
 					(int) $this->ctx['term_id'],
 					$this->ctx['search'],
+					! empty( $this->ctx['search_term'] ), // 4.1.4: a search plugin's ids are a search results page (pub())
 					(bool) $this->ctx['all_products'],
 					(bool) $this->ctx['variations_as_products'],
 					array_values( array_map( 'intval', (array) $this->ctx['include'] ) ),
@@ -241,6 +248,32 @@ class WooBeWoo_PF_Engine {
 				)
 			)
 		);
+	}
+
+	/**
+	 * 4.1.4: the query params of a cache key, with the typed text (search box, custom field text) as text_key() makes
+	 * it: the search is case insensitive, so "Oak" and "oak" share their cached ids, counts and facets.
+	 *
+	 * @since 4.1.4
+	 */
+	private function key_params() {
+		$p = $this->query->params_without_page();
+		foreach ( $p as $k => $v ) {
+			if ( is_string( $v ) && ( 'wpf_q' === $k || ( 0 === strpos( (string) $k, 'wpf_' ) && WooBeWoo_PF_Query::is_text_key( substr( (string) $k, 4 ) ) ) ) ) {
+				$p[ $k ] = self::text_key( $v );
+			}
+		}
+		return $p;
+	}
+
+	/**
+	 * 4.1.4: typed text as a cache key: white space collapsed, trimmed, lowercased.
+	 *
+	 * @since 4.1.4
+	 */
+	public static function text_key( $text ) {
+		$text = WooBeWoo_PF_Query::squash_space( $text );
+		return function_exists( 'mb_strtolower' ) ? mb_strtolower( $text, 'UTF-8' ) : strtolower( $text );
 	}
 
 	/**
@@ -311,17 +344,27 @@ class WooBeWoo_PF_Engine {
 		return $v;
 	}
 
-	public static function cache_set( $key, $value ) {
+	/**
+	 * cache_set.
+	 *
+	 * @version 4.1.4
+	 *
+	 * @param string $key   Cache key ('wpf4_' keys count into the transient row cap).
+	 * @param mixed  $value Value.
+	 * @param int    $ttl   4.1.4: seconds to keep it (0: CACHE_TTL).
+	 */
+	public static function cache_set( $key, $value, $ttl = 0 ) {
 		if ( self::$nocache ) {
 			return;
 		}
-		wp_cache_set( $key, $value, self::CACHE_GROUP, self::CACHE_TTL );
+		$ttl = $ttl > 0 ? (int) $ttl : self::CACHE_TTL;
+		wp_cache_set( $key, $value, self::CACHE_GROUP, $ttl );
 		// 4.0.1: without a persistent object cache every entry is a wp_options row, and a visitor can make new keys at
 		// will (search text, typed prices), so the table keeps at most this many of them until they expire.
 		if ( ! wp_using_ext_object_cache() && ! self::cache_has_room() ) {
 			return;
 		}
-		set_transient( $key, $value, self::CACHE_TTL );
+		set_transient( $key, $value, $ttl );
 	}
 
 	/**
@@ -329,23 +372,36 @@ class WooBeWoo_PF_Engine {
 	 * counted once per request, expired rows are removed first when the cap is reached.
 	 *
 	 * @since 4.0.1
+	 * @version 4.1.4
+	 *
+	 * @param string $prefix 4.1.4: which rows: 'wpf4_' (cached results) or 'wpf4s_' (last known counts), each kept under
+	 *                       the cap on its own, so rows left from before 4.1.4 never block the result cache.
 	 */
-	private static function cache_has_room() {
-		static $rows = null;
-		global $wpdb;
+	private static function cache_has_room( $prefix = 'wpf4_' ) {
+		static $rows = array();
 		$cap = (int) apply_filters( 'woobewoo_pf_engine_cache_rows', 5000 );
-		if ( null === $rows ) {
-			$rows = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->options} WHERE option_name LIKE %s", $wpdb->esc_like( '_transient_wpf4_' ) . '%' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
-			if ( $rows >= $cap && function_exists( 'delete_expired_transients' ) ) {
+		if ( ! isset( $rows[ $prefix ] ) ) {
+			$rows[ $prefix ] = self::cache_rows( $prefix );
+			if ( $rows[ $prefix ] >= $cap && function_exists( 'delete_expired_transients' ) ) {
 				delete_expired_transients( true );
-				$rows = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->options} WHERE option_name LIKE %s", $wpdb->esc_like( '_transient_wpf4_' ) . '%' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+				$rows[ $prefix ] = self::cache_rows( $prefix );
 			}
 		}
-		if ( $rows >= $cap ) {
+		if ( $rows[ $prefix ] >= $cap ) {
 			return false;
 		}
-		++$rows;
+		++$rows[ $prefix ];
 		return true;
+	}
+
+	/**
+	 * Engine transient rows with this key prefix in the options table.
+	 *
+	 * @since 4.1.4
+	 */
+	private static function cache_rows( $prefix ) {
+		global $wpdb;
+		return (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->options} WHERE option_name LIKE %s", $wpdb->esc_like( '_transient_' . $prefix ) . '%' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
 	}
 
 	/* ------------------------------------------------------------------ modes */
@@ -376,6 +432,25 @@ class WooBeWoo_PF_Engine {
 		$leaf = ! empty( $this->ctx['force_leaf'] ) || $n >= 2 || ! empty( $this->query->meta ) || ( is_array( $this->query->price ) && null !== $this->query->price[0] );
 		$this->leafMode = (bool) apply_filters( 'woobewoo_pf_engine_leaf_mode', $leaf, $this );
 		return $this->leafMode;
+	}
+
+	/**
+	 * 4.1.4: is this a search results page (the page's search term, or a search plugin's matches for it)?
+	 *
+	 * @since 4.1.4
+	 */
+	public function on_search() {
+		return '' !== (string) $this->ctx['search'] || ! empty( $this->ctx['search_term'] );
+	}
+
+	/**
+	 * 4.1.4: "this row is listed" on alias $a: `in_search` on a search results page (WooCommerce lists "Search results
+	 * only" products there and leaves "Shop only" ones out), else `published`. For add-ons that write their own WHERE.
+	 *
+	 * @since 4.1.4
+	 */
+	public function pub( $a = 'l' ) {
+		return $a . ( $this->on_search() ? '.in_search = 1' : '.published = 1' );
 	}
 
 	/**
@@ -457,12 +532,226 @@ class WooBeWoo_PF_Engine {
 		return count( $j['ids'] ) * 1000000;
 	}
 
+	/**
+	 * The search page term (`s`) and a search box without a Search by text block: name and both descriptions, every
+	 * word the way WordPress's own search reads the term (search_terms()).
+	 *
+	 * @version 4.1.4
+	 */
 	private function search_sql( $text ) {
-		global $wpdb;
-		$like = '%' . $wpdb->esc_like( $text ) . '%';
 		// 4.0.2: the description and short description of a password protected product are not public (core's own
-		// search skips them for visitors too), so they never match; its name still does.
-		return $wpdb->prepare( "EXISTS (SELECT 1 FROM {$wpdb->posts} ps WHERE ps.ID = " . $this->pid() . " AND (ps.post_title LIKE %s OR (ps.post_password = '' AND (ps.post_excerpt LIKE %s OR ps.post_content LIKE %s))))", $like, $like, $like ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared -- the interpolated pieces are $wpdb->prepare() fragments, cast integers and our own index table names; nothing comes from the request unprepared
+		// search skips them for visitors too), so they never match; its name still does (text_word_sql()).
+		// 4.1.4: one id list per term and request (text_ids_cond()) instead of a correlated EXISTS on every row.
+		$text = WooBeWoo_PF_Query::squash_space( $text );
+		if ( '' === $text ) {
+			return '1 = 1';
+		}
+		// 4.1.4 (Zendesk 40291): every word, in any order, like the search results WordPress lists on the same page.
+		// Before, the whole text was one phrase, so "stealth harness" found 0 products (and the blocks no choices)
+		// while WordPress listed the 11 "Mystic Stealth Kite Harness"-like products.
+		$not   = array();
+		$words = self::search_terms( $text, $not );
+		$o     = self::text_options( array( 'title' => true, 'excerpt' => true, 'content' => true ) );
+		$c     = array();
+		if ( count( $words ) > 1 ) {
+			$c[] = $this->text_ids_cond( implode( ' ', $words ), $words, 'and', $o );
+		} elseif ( $words ) {
+			$c[] = $this->text_ids_cond( $words[0], $words, 'phrase', $o );
+		}
+		foreach ( $not as $w ) {
+			$c[] = 'NOT (' . $this->text_ids_cond( $w, array( $w ), 'phrase', $o ) . ')';
+		}
+		return $c ? '(' . implode( ' AND ', $c ) . ')' : '1 = 1';
+	}
+
+	/**
+	 * 4.1.4: the words of a search term as WP_Query::parse_search() and parse_search_terms() read them: a quoted part
+	 * is one phrase, single letters, a lone "-" and search stopwords are dropped, an exclusion ("-word") goes to $not
+	 * (products with it are left out), and a term of only dropped words or of more than 9 terms is searched whole.
+	 *
+	 * @since 4.1.4
+	 *
+	 * @param string $text Search term, white space collapsed.
+	 * @param array  $not  Filled with the excluded words.
+	 * @return string[] Words every product must have (empty when only exclusions are left).
+	 */
+	public static function search_terms( $text, &$not = null ) {
+		$not  = array();
+		$text = str_replace( array( "\r", "\n" ), '', (string) $text );
+		if ( ! preg_match_all( '/".*?("|$)|((?<=[\t ",+])|^)[^\t ",+]+/', $text, $m ) ) {
+			return array( $text );
+		}
+		static $stop = null;
+		if ( null === $stop ) {
+			// Core's list and filter (WP_Query::get_search_stopwords(), which is protected).
+			$stop = array();
+			foreach ( explode( ',', _x( 'about,an,are,as,at,be,by,com,for,from,how,in,is,it,of,on,or,that,the,this,to,was,what,when,where,who,will,with,www', 'Comma-separated list of search stopwords in your language' ) ) as $w ) { // phpcs:ignore WordPress.WP.I18n.MissingArgDomain -- core's own string, translated by WordPress
+				$w = trim( $w, "\r\n\t " );
+				if ( '' !== $w ) {
+					$stop[] = $w;
+				}
+			}
+			$stop = (array) apply_filters( 'wp_search_stopwords', $stop ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- core hook, read so the words match WordPress's search
+		}
+		$lower  = function_exists( 'mb_strtolower' ) ? 'mb_strtolower' : 'strtolower';
+		$prefix = (string) apply_filters( 'wp_query_search_exclusion_prefix', '-' ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- core hook
+		$words  = array();
+		foreach ( $m[0] as $term ) {
+			$term = preg_match( '/^".+"$/', $term ) ? trim( $term, "\"'" ) : trim( $term, "\"' " );
+			if ( '' === $term || ( 1 === strlen( $term ) && preg_match( '/^[a-z\-]$/i', $term ) ) ) {
+				continue;
+			}
+			if ( in_array( call_user_func( $lower, $term ), $stop, true ) ) {
+				continue;
+			}
+			if ( '' !== $prefix && 0 === strpos( $term, $prefix ) ) {
+				$term = (string) substr( $term, strlen( $prefix ) );
+				if ( '' !== $term ) {
+					$not[] = $term;
+				}
+				continue;
+			}
+			$words[] = $term;
+		}
+		if ( ( ! $words && ! $not ) || count( $words ) + count( $not ) > 9 ) {
+			$not = array();
+			return array( $text );
+		}
+		$not = array_values( array_unique( $not ) );
+		return array_values( array_unique( $words ) );
+	}
+
+	/**
+	 * 4.1.4: the fields a text search reads, in one fixed shape (part of the id list cache key).
+	 *
+	 * @since 4.1.4
+	 */
+	private static function text_options( $o ) {
+		$taxes = isset( $o['taxes'] ) ? array_values( array_unique( array_map( 'strval', (array) $o['taxes'] ) ) ) : array();
+		$meta  = isset( $o['meta'] ) ? array_values( array_unique( array_map( 'strval', (array) $o['meta'] ) ) ) : array();
+		sort( $taxes );
+		sort( $meta );
+		return array(
+			'title'   => ! empty( $o['title'] ),
+			'excerpt' => ! empty( $o['excerpt'] ),
+			'content' => ! empty( $o['content'] ),
+			'sku'     => ! empty( $o['sku'] ),
+			'taxes'   => $taxes,
+			'attr'    => ! empty( $o['attr'] ),
+			'meta'    => $meta,
+			'exact'   => ! empty( $o['exact'] ) && $meta,
+			'full'    => ! empty( $o['full'] ),
+		);
+	}
+
+	/**
+	 * 4.1.4: a text search as the root product ids it matches, found once per request instead of a correlated EXISTS
+	 * on every product, recount and variation row. Each word is one uncorrelated query over the searched fields
+	 * (text_word_sql(); a variation SKU counts for its parent); "all words" ($logic 'and') intersects the lists, "any
+	 * word" merges them, 'phrase' is the whole text. The list is memoized for the request and cached by normalized
+	 * text, options and index version. Returns the WHERE condition on the row's product id (0 = 1 when nothing
+	 * matches); a list longer than `woobewoo_pf_text_ids_limit` (20000) is read through derived tables instead.
+	 *
+	 * @since 4.1.4
+	 *
+	 * @param string $text  Typed text, white space collapsed.
+	 * @param array  $words Words (or the whole text) to match.
+	 * @param string $logic 'and', 'or' or 'phrase'.
+	 * @param array  $o     text_options().
+	 * @return string
+	 */
+	private function text_ids_cond( $text, $words, $logic, $o ) {
+		global $wpdb;
+		$key = 'wpf4_' . md5( wp_json_encode( array( 'text_ids', self::text_key( $text ), $logic, $o, WooBeWoo_PF_Index::version() ) ) );
+		if ( ! isset( self::$textIds[ $key ] ) ) {
+			$entry = self::cache_get( $key );
+			if ( ! is_array( $entry ) || ! ( isset( $entry['ids'] ) || isset( $entry['many'] ) ) ) {
+				$list = null;
+				foreach ( $this->text_word_sql( $text, $words, $o ) as $sql ) {
+					++self::$queries;
+					$ids  = array_map( 'intval', (array) $wpdb->get_col( $sql ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.NotPrepared -- built from $wpdb->prepare() fragments and core table names in text_word_sql()
+					$list = null === $list ? $ids : ( 'and' === $logic ? array_intersect( $list, $ids ) : array_merge( $list, $ids ) );
+					if ( 'and' === $logic && ! $list ) {
+						break; // a word nothing matches: no product has every word
+					}
+				}
+				$list = array_values( array_unique( array_filter( (array) $list ) ) );
+				sort( $list );
+				$limit = (int) apply_filters( 'woobewoo_pf_text_ids_limit', 20000, $this );
+				$entry = ( $limit > 0 && count( $list ) > $limit ) ? array( 'many' => count( $list ) ) : array( 'ids' => $list );
+				self::cache_set( $key, $entry );
+			}
+			self::$textIds[ $key ] = $entry;
+		}
+		$entry = self::$textIds[ $key ];
+		$pid   = $this->pid();
+		if ( isset( $entry['ids'] ) ) {
+			return $entry['ids'] ? $pid . ' IN (' . implode( ',', array_map( 'intval', (array) $entry['ids'] ) ) . ')' : '0 = 1';
+		}
+		// A very long list: the same uncorrelated queries as derived tables, materialized once per statement.
+		$sqls = $this->text_word_sql( $text, $words, $o );
+		if ( 'and' === $logic ) {
+			$c = array();
+			foreach ( $sqls as $i => $sql ) {
+				$c[] = "$pid IN (SELECT tw$i.id FROM ($sql) tw$i)";
+			}
+			return '(' . implode( ' AND ', $c ) . ')';
+		}
+		return "$pid IN (SELECT tw.id FROM (" . implode( ' UNION ', $sqls ) . ') tw)';
+	}
+
+	/**
+	 * 4.1.4: one uncorrelated SELECT per word (a UNION over the searched fields) returning the root product ids (column
+	 * `id`) that match it. Same rules as the 4.0.2 correlated version: the name of any product, every other field
+	 * (descriptions, SKU, terms, custom fields) only of a product without a password; "Whole words only" is a REGEXP.
+	 *
+	 * @since 4.1.4
+	 */
+	private function text_word_sql( $text, $words, $o ) {
+		global $wpdb;
+		$op  = $o['full'] ? 'REGEXP' : 'LIKE';
+		$out = array();
+		foreach ( $words as $word ) {
+			$val = $o['full'] ? '(^|[^[:alnum:]_])' . preg_replace( '/([.\\+*?\[^\]$(){}=!<>|:\-#])/', '\\\\$1', $word ) . '([^[:alnum:]_]|$)' : '%' . $wpdb->esc_like( $word ) . '%';
+			$sel = array();
+			$c   = array();
+			if ( $o['title'] ) {
+				$c[] = $wpdb->prepare( "ps.post_title $op %s", $val ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- operator is a fixed string
+			}
+			foreach ( array( 'excerpt' => 'ps.post_excerpt', 'content' => 'ps.post_content' ) as $k => $col ) {
+				if ( $o[ $k ] ) {
+					// 4.0.2: descriptions of a password protected product are not public: only its name is searched.
+					$c[] = "(ps.post_password = '' AND " . $wpdb->prepare( "$col $op %s", $val ) . ')'; // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- column and operator are fixed strings
+				}
+			}
+			if ( $c ) {
+				$sel[] = "SELECT ps.ID AS id FROM {$wpdb->posts} ps WHERE ps.post_type = 'product' AND (" . implode( ' OR ', $c ) . ')';
+			}
+			if ( $o['sku'] ) {
+				// The product's own SKU or one of its variations' (counted for the parent); the product must be open.
+				$sel[] = "SELECT pr.ID AS id FROM {$wpdb->postmeta} pk INNER JOIN {$wpdb->posts} pv ON pv.ID = pk.post_id AND pv.post_type IN ('product', 'product_variation') INNER JOIN {$wpdb->posts} pr ON pr.ID = IF(pv.post_type = 'product_variation', pv.post_parent, pv.ID) AND pr.post_password = '' WHERE pk.meta_key = '_sku' AND " . $wpdb->prepare( "pk.meta_value $op %s", $val ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- operator is a fixed string
+			}
+			if ( $o['taxes'] || $o['attr'] ) {
+				$tw = array();
+				if ( $o['taxes'] ) {
+					$tw[] = 'tt.taxonomy IN (' . implode( ',', array_map( function ( $t ) use ( $wpdb ) {
+						return $wpdb->prepare( '%s', $t );
+					}, $o['taxes'] ) ) . ')';
+				}
+				if ( $o['attr'] ) {
+					$tw[] = "tt.taxonomy LIKE 'pa\\_%'";
+				}
+				$sel[] = "SELECT tr.object_id AS id FROM {$wpdb->terms} tm INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_id = tm.term_id INNER JOIN {$wpdb->term_relationships} tr ON tr.term_taxonomy_id = tt.term_taxonomy_id INNER JOIN {$wpdb->posts} pw ON pw.ID = tr.object_id AND pw.post_password = '' WHERE (" . implode( ' OR ', $tw ) . ') AND ' . $wpdb->prepare( "tm.name $op %s", $val ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- taxonomy list built with prepare(), operator fixed
+			}
+			if ( $o['meta'] ) {
+				$in    = implode( ',', array_map( function ( $k ) use ( $wpdb ) {
+					return $wpdb->prepare( '%s', $k );
+				}, $o['meta'] ) );
+				$sel[] = "SELECT pf.post_id AS id FROM {$wpdb->postmeta} pf INNER JOIN {$wpdb->posts} pw ON pw.ID = pf.post_id AND pw.post_password = '' WHERE pf.meta_key IN ($in) AND " . ( $o['exact'] ? $wpdb->prepare( 'pf.meta_value = %s', $text ) : $wpdb->prepare( "pf.meta_value $op %s", $val ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- key list built with prepare(), operator fixed
+			}
+			$out[] = $sel ? implode( ' UNION ', $sel ) : 'SELECT 0 AS id FROM DUAL WHERE 1 = 0';
+		}
+		return $out;
 	}
 
 	/**
@@ -488,9 +777,10 @@ class WooBeWoo_PF_Engine {
 	 * short description, SKU, category / tag / brand / attribute names, custom fields), "Several words must" (any / all),
 	 * "Whole words only" and, for custom fields, "Exactly the value". A block without any of these settings searches
 	 * the name and both descriptions, like 3.x.
+	 *
+	 * @version 4.1.4
 	 */
 	private function text_sql( $block, $text ) {
-		global $wpdb;
 		// An add-on (Pro search engines: SearchWP, Relevanssi, ElasticPress) may answer the text with product ids.
 		$ids = apply_filters( 'woobewoo_pf_text_search_ids', null, $text, $block, $this );
 		if ( is_array( $ids ) ) {
@@ -540,7 +830,7 @@ class WooBeWoo_PF_Engine {
 		$sku   = $on( 'f_search_by_meta_sku' );
 		$exact = $meta && isset( $s['f_meta_match'] ) && 'exact' === $s['f_meta_match'];
 		$full  = $on( 'f_search_only_by_full_word' );
-		$text  = trim( (string) $text );
+		$text  = WooBeWoo_PF_Query::squash_space( $text ); // 4.1.4: white space collapsed, as the id list cache keys it
 		if ( ! $title && ! $content && ! $excerpt && ! $taxes && ! $attrTax && ! $sku && ! $meta ) {
 			$title = true;
 		}
@@ -550,59 +840,26 @@ class WooBeWoo_PF_Engine {
 		if ( ! $words ) {
 			return '1 = 1';
 		}
-		$pid   = $this->pid();
-		// 4.0.2: only the name of a password-protected product is public; every other field needs an open product.
-		$open  = "EXISTS (SELECT 1 FROM {$wpdb->posts} pw WHERE pw.ID = $pid AND pw.post_password = '')";
-		$terms = array();
-		foreach ( $words as $word ) {
-			$val = $full ? '(^|[^[:alnum:]_])' . preg_replace( '/([.\\+*?\[^\]$(){}=!<>|:\-#])/', '\\\\$1', $word ) . '([^[:alnum:]_]|$)' : '%' . $wpdb->esc_like( $word ) . '%';
-			$op    = $full ? 'REGEXP' : 'LIKE';
-			$or    = array();
-			$cols  = array();
-			if ( $title ) {
-				$cols[] = 'ps.post_title';
-			}
-			if ( $excerpt ) {
-				$cols[] = 'ps.post_excerpt';
-			}
-			if ( $content ) {
-				$cols[] = 'ps.post_content';
-			}
-			if ( $cols ) {
-				$c = array();
-				foreach ( $cols as $col ) {
-					$cond = $wpdb->prepare( "$col $op %s", $val ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- column and operator are fixed strings chosen above
-					// 4.0.2: descriptions of a password protected product are not public: only its name is searched.
-					$c[]  = 'ps.post_title' === $col ? $cond : "(ps.post_password = '' AND $cond)";
-				}
-				$or[] = "EXISTS (SELECT 1 FROM {$wpdb->posts} ps WHERE ps.ID = $pid AND (" . implode( ' OR ', $c ) . '))';
-			}
-			if ( $sku ) {
-				$or[] = "($open AND " . $wpdb->prepare( "EXISTS (SELECT 1 FROM {$wpdb->postmeta} pk WHERE pk.meta_key = '_sku' AND pk.meta_value $op %s AND (pk.post_id = $pid OR pk.post_id IN (SELECT pv.ID FROM {$wpdb->posts} pv WHERE pv.post_parent = $pid AND pv.post_type = 'product_variation')))", $val ) . ')'; // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- operator and alias are fixed strings
-			}
-			if ( $taxes || $attrTax ) {
-				$tw = array();
-				if ( $taxes ) {
-					$tw[] = 'tt.taxonomy IN (' . implode( ',', array_map( function ( $t ) use ( $wpdb ) {
-						return $wpdb->prepare( '%s', $t );
-					}, array_unique( $taxes ) ) ) . ')';
-				}
-				if ( $attrTax ) {
-					$tw[] = "tt.taxonomy LIKE 'pa\\_%'";
-				}
-				$or[] = "($open AND " . $wpdb->prepare( "EXISTS (SELECT 1 FROM {$wpdb->term_relationships} tr INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = tr.term_taxonomy_id INNER JOIN {$wpdb->terms} tm ON tm.term_id = tt.term_id WHERE tr.object_id = $pid AND (" . implode( ' OR ', $tw ) . ") AND tm.name $op %s)", $val ) . ')'; // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared -- taxonomy list built with prepare(), operator fixed
-			}
-			if ( $meta ) {
-				$in   = implode( ',', array_map( function ( $k ) use ( $wpdb ) {
-					return $wpdb->prepare( '%s', $k );
-				}, $meta ) );
-				$or[] = "($open AND " . ( $exact
-					? $wpdb->prepare( "EXISTS (SELECT 1 FROM {$wpdb->postmeta} pf WHERE pf.post_id = $pid AND pf.meta_key IN ($in) AND pf.meta_value = %s)", $text ) // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared -- key list built with prepare()
-					: $wpdb->prepare( "EXISTS (SELECT 1 FROM {$wpdb->postmeta} pf WHERE pf.post_id = $pid AND pf.meta_key IN ($in) AND pf.meta_value $op %s)", $val ) ) . ')'; // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared -- key list built with prepare(), operator fixed
-			}
-			$terms[] = '(' . implode( ' OR ', $or ) . ')';
-		}
-		return '(' . implode( 'and' === $logic ? ' AND ' : ' OR ', $terms ) . ')';
+		// 4.1.4: the matching product ids once per request and term (text_ids_cond()), not a correlated EXISTS per word and
+		// field on every product, recount and variation row (~3,800 products took 7-9 s). 4.0.2 rules kept in text_word_sql().
+		return $this->text_ids_cond(
+			$text,
+			array_values( array_unique( $words ) ),
+			( 'and' === $logic || 'or' === $logic ) ? $logic : 'phrase',
+			self::text_options(
+				array(
+					'title'   => $title,
+					'excerpt' => $excerpt,
+					'content' => $content,
+					'sku'     => $sku,
+					'taxes'   => $taxes,
+					'attr'    => $attrTax,
+					'meta'    => $meta,
+					'exact'   => $exact,
+					'full'    => $full,
+				)
+			)
+		);
 	}
 
 	/**
@@ -867,7 +1124,7 @@ class WooBeWoo_PF_Engine {
 			return '';
 		}
 		if ( 'product' === $this->sqlMode ) {
-			return $wpdb->prepare( "EXISTS (SELECT 1 FROM {$this->t['prices']} pr INNER JOIN {$this->t['products']} v ON v.product_id = pr.product_id AND v.product_type <> 'variable' AND v.published = 1 WHERE v.root_id = l.product_id AND pr.currency = %s AND " . implode( ' AND ', $parts ) . ')', $cur ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared -- the interpolated pieces are $wpdb->prepare() fragments, cast integers and our own index table names; nothing comes from the request unprepared
+			return $wpdb->prepare( "EXISTS (SELECT 1 FROM {$this->t['prices']} pr INNER JOIN {$this->t['products']} v ON v.product_id = pr.product_id AND v.product_type <> 'variable' AND " . $this->pub( 'v' ) . " WHERE v.root_id = l.product_id AND pr.currency = %s AND " . implode( ' AND ', $parts ) . ')', $cur ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared -- the interpolated pieces are $wpdb->prepare() fragments, cast integers and our own index table names; nothing comes from the request unprepared
 		}
 		return $wpdb->prepare( "EXISTS (SELECT 1 FROM {$this->t['prices']} pr WHERE pr.product_id = l.product_id AND pr.currency = %s AND " . implode( ' AND ', $parts ) . ')', $cur ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared -- the interpolated pieces are $wpdb->prepare() fragments, cast integers and our own index table names; nothing comes from the request unprepared
 	}
@@ -924,7 +1181,7 @@ class WooBeWoo_PF_Engine {
 		$this->sqlMode = $mode;
 		$joins  = array();
 		$tjoins = array();
-		$w      = array( 'leaf' === $mode ? "l.product_type <> 'variable'" : 'l.parent_id = 0', 'l.published = 1' );
+		$w      = array( 'leaf' === $mode ? $this->leaf_cond() : 'l.parent_id = 0', $this->pub( 'l' ) );
 		$plain  = true;
 		// WooCommerce "Hide out of stock items": the shop never lists them, so counts and results leave them out too
 		// (a size whose only products are sold out would say "(1)" and then show nothing). Not when the shopper asks for them.
@@ -1185,7 +1442,7 @@ class WooBeWoo_PF_Engine {
 	 */
 	private function set_cond( $ids, $a = 'p' ) {
 		if ( null === $ids ) {
-			return "$a.parent_id = 0 AND $a.published = 1";
+			return "$a.parent_id = 0 AND " . $this->pub( $a );
 		}
 		if ( ! $ids ) {
 			return '0 = 1';
@@ -1211,9 +1468,26 @@ class WooBeWoo_PF_Engine {
 	/**
 	 * order_sql.
 	 *
-	 * @version 4.1.3
+	 * 4.1.4: with ctx stock_first (a Sort by block's "Products in stock come first", set through the
+	 * woobewoo_pf_engine_stock_first filter) every sort, the default and a custom one included, puts out of stock
+	 * products last. On backorder counts as in stock, as everywhere in the 4.0 engine.
+	 *
+	 * @version 4.1.4
 	 */
 	private function order_sql( $sort ) {
+		$order = $this->order_sql_base( $sort );
+		if ( ! empty( $this->ctx['stock_first'] ) ) {
+			$order = "(p.stock_status = 'outofstock') ASC, " . $order;
+		}
+		return $order;
+	}
+
+	/**
+	 * order_sql_base: the ORDER BY of a sort key alone.
+	 *
+	 * @version 4.1.3
+	 */
+	private function order_sql_base( $sort ) {
 		$sort = $sort ? $sort : 'default';
 		switch ( $sort ) {
 			case 'popularity':
@@ -1250,8 +1524,9 @@ class WooBeWoo_PF_Engine {
 		$set   = $this->set_ids();
 		$order = $this->order_sql( $sort );
 		$force = '';
-		if ( $limit > 0 && is_array( $set ) && count( $set ) > 5000 ) {
-			// A wide set: walk the sort index in order and stop at the page instead of sorting the whole id list.
+		if ( $limit > 0 && is_array( $set ) && count( $set ) > 5000 && ! $this->on_search() && empty( $this->ctx['stock_first'] ) ) {
+			// A wide set: walk the sort index in order and stop at the page instead of sorting the whole id list (the
+			// sort keys start with `published`, so not on a search results page, 4.1.4).
 			$sort = $sort ? $sort : 'default';
 			if ( 'default' === $sort ) {
 				$force = ' FORCE INDEX (sort_default)';
@@ -1372,7 +1647,7 @@ class WooBeWoo_PF_Engine {
 		$set = $this->set_ids();
 		if ( null === $set ) {
 			++self::$queries;
-			$n = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$this->t['products']} p WHERE p.parent_id = 0 AND p.published = 1" ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- direct query on our own facet index tables (names from self::tables() / $this->t, built from $wpdb->prefix); every value is cast or $wpdb->prepare()d
+			$n = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$this->t['products']} p WHERE p.parent_id = 0 AND " . $this->pub( 'p' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- direct query on our own facet index tables (names from self::tables() / $this->t, built from $wpdb->prefix); every value is cast or $wpdb->prepare()d
 		} else {
 			$n = count( $set );
 		}
@@ -1423,7 +1698,23 @@ class WooBeWoo_PF_Engine {
 	 * Key of the "last known counts" entry: like the facets cache key but without the index version.
 	 */
 	private function stale_key( $only ) {
-		return 'wpf4s_' . md5( wp_json_encode( array( (int) $this->ctx['filter_id'], $this->blocks_sig(), $this->query->params_without_page(), $this->ctx['currency'], $this->ctx['lang'], $this->ctx['taxonomy'], (int) $this->ctx['term_id'], $this->ctx['search'], (bool) $this->ctx['all_products'], array_values( (array) $only ), $this->extra_sql_sig() ) ) );
+		$parts = array( (int) $this->ctx['filter_id'], $this->blocks_sig(), $this->query->params_without_page(), $this->ctx['currency'], $this->ctx['lang'], $this->ctx['taxonomy'], (int) $this->ctx['term_id'], $this->ctx['search'], (bool) $this->ctx['all_products'], array_values( (array) $only ), $this->extra_sql_sig() );
+		// 4.1.4: a base set (include / exclude: the search page ids of a search plugin) is part of the entry, else two
+		// search terms answered with ids shared one; appended only when set, so the other keys stay as they were.
+		if ( ! empty( $this->ctx['include'] ) || ! empty( $this->ctx['exclude'] ) ) {
+			$parts[] = md5( wp_json_encode( array( array_values( array_map( 'intval', (array) $this->ctx['include'] ) ), array_values( array_map( 'intval', (array) $this->ctx['exclude'] ) ) ) ) );
+		}
+		return 'wpf4s_' . md5( wp_json_encode( $parts ) );
+	}
+
+	/**
+	 * 4.1.4: does the request carry text a visitor typed (a search box, custom field text, the search page term)? Each
+	 * such text is a new key, so no "last known counts" entry is kept for it.
+	 *
+	 * @since 4.1.4
+	 */
+	private function has_typed_text() {
+		return '' !== (string) $this->query->q || (bool) array_filter( array_map( 'strval', (array) $this->query->text ), 'strlen' ) || '' !== (string) $this->ctx['search'] || ! empty( $this->ctx['search_term'] );
 	}
 
 	/**
@@ -1435,7 +1726,8 @@ class WooBeWoo_PF_Engine {
 			return null;
 		}
 		$entry = get_transient( $this->stale_key( $only ) );
-		if ( ! is_array( $entry ) || empty( $entry['data'] ) ) {
+		// 4.1.4: counts of older engine code (CODE_REV, e.g. the 40450 leaf rows) are not served, only recomputed.
+		if ( ! is_array( $entry ) || empty( $entry['data'] ) || ! isset( $entry['rev'] ) || self::CODE_REV !== (int) $entry['rev'] ) {
 			return null;
 		}
 		$engine = $this;
@@ -1499,8 +1791,10 @@ class WooBeWoo_PF_Engine {
 		}
 		$out = apply_filters( 'woobewoo_pf_engine_facets', $ordered, $this );
 		self::cache_set( $key, $out );
-		if ( ! self::$nocache ) {
-			set_transient( $this->stale_key( $only ), array( 'version' => WooBeWoo_PF_Index::version(), 'data' => $out ), 7 * DAY_IN_SECONDS );
+		// 4.1.4: no "last known counts" for typed text (one 7-day row per term typed, without any cap); the others are
+		// kept under the engine's row cap (cache_has_room( 'wpf4s_' )) when there is no persistent object cache.
+		if ( ! self::$nocache && ! $this->has_typed_text() && ( wp_using_ext_object_cache() || self::cache_has_room( 'wpf4s_' ) ) ) {
+			set_transient( $this->stale_key( $only ), array( 'version' => WooBeWoo_PF_Index::version(), 'rev' => self::CODE_REV, 'data' => $out ), 7 * DAY_IN_SECONDS );
 		}
 		return $out;
 	}
@@ -1576,7 +1870,7 @@ class WooBeWoo_PF_Engine {
 		}
 		$ph = implode( ',', array_fill( 0, count( $taxes ), '%s' ) );
 		if ( null === $set ) {
-			$sql = "SELECT t.taxonomy, t.term_id, t.term_slug, COUNT(*) AS c, SUM(t.direct) AS d FROM {$this->t['terms']} t INNER JOIN {$this->t['products']} p ON p.product_id = t.product_id AND p.parent_id = 0 AND p.published = 1 WHERE t.taxonomy IN ($ph) AND t.has_variation = 1 GROUP BY t.taxonomy, t.term_id, t.term_slug";
+			$sql = "SELECT t.taxonomy, t.term_id, t.term_slug, COUNT(*) AS c, SUM(t.direct) AS d FROM {$this->t['terms']} t INNER JOIN {$this->t['products']} p ON p.product_id = t.product_id AND p.parent_id = 0 AND " . $this->pub( 'p' ) . " WHERE t.taxonomy IN ($ph) AND t.has_variation = 1 GROUP BY t.taxonomy, t.term_id, t.term_slug";
 		} else {
 			$sql = "SELECT t.taxonomy, t.term_id, t.term_slug, COUNT(*) AS c, SUM(t.direct) AS d FROM {$this->t['terms']} t WHERE t.product_id IN (" . implode( ',', $set ) . ") AND t.taxonomy IN ($ph) AND t.has_variation = 1 GROUP BY t.taxonomy, t.term_id, t.term_slug";
 		}
@@ -1703,12 +1997,23 @@ class WooBeWoo_PF_Engine {
 	 */
 	private function leaf_set_cond( $set ) {
 		if ( null === $set ) {
-			return "l.product_type <> 'variable' AND l.published = 1";
+			return $this->leaf_cond() . ' AND ' . $this->pub( 'l' );
 		}
 		if ( ! $set ) {
 			return '0 = 1';
 		}
-		return "l.product_type <> 'variable' AND l.published = 1 AND l.root_id IN (" . implode( ',', $set ) . ')';
+		return $this->leaf_cond() . ' AND ' . $this->pub( 'l' ) . ' AND l.root_id IN (' . implode( ',', $set ) . ')';
+	}
+
+	/**
+	 * 4.1.4: which index rows stand for a product in leaf mode (two or more picks, stock, a price range). Simple
+	 * products and variations, and a variable product with no published variation (none made yet, none priced, all
+	 * disabled) as itself: before, such a product dropped out with a second pick while one pick still listed it, and
+	 * the classic engine lists it (Zendesk 40450). Uses the parent_published key. "Published" is pub(): on a search
+	 * results page the variations of a "Search results only" product count, as in the rest of the query.
+	 */
+	private function leaf_cond( $a = 'l' ) {
+		return "({$a}.product_type <> 'variable' OR NOT EXISTS (SELECT 1 FROM {$this->t['products']} lv WHERE lv.parent_id = {$a}.product_id AND " . $this->pub( 'lv' ) . '))';
 	}
 
 	/**
