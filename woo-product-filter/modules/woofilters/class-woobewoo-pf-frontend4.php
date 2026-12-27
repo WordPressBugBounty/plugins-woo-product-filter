@@ -40,6 +40,13 @@ class WooBeWoo_PF_Frontend4 {
 	/** 4.1.1: tokens of the filter roots rendered in this request (root_token()). */
 	private static $rootTokens = array();
 
+	/**
+	 * 4.2.0: the storefront script's settings of this page (see print_config_block()).
+	 *
+	 * @var array|null
+	 */
+	private static $config = null;
+
 	/* ------------------------------------------------------------------ boot */
 
 	public static function boot( $module ) {
@@ -153,6 +160,9 @@ class WooBeWoo_PF_Frontend4 {
 		if ( ! in_array( $action, self::addonActions(), true ) ) {
 			return;
 		}
+		if ( ! is_string( $_POST['with_wpf_filter'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+			return; // 4.2.0
+		}
 		parse_str( (string) wp_unslash( $_POST['with_wpf_filter'] ), $params ); // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
 		foreach ( (array) $params as $k => $v ) {
 			if ( 0 === strpos( (string) $k, 'wpf_' ) && is_scalar( $v ) ) {
@@ -170,7 +180,7 @@ class WooBeWoo_PF_Frontend4 {
 		$id = isset( $_GET['wpf4_filter'] ) ? (int) $_GET['wpf4_filter'] : 0; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
 		if ( $id ) {
 			$f = self::filter( $id );
-			if ( $f && self::is_engine4( $f['id'], $f['settings'] ) ) {
+			if ( $f && self::is_engine4( $f['id'], $f['settings'] ) && ! self::is_off( $f['settings'] ) ) { // 4.2.0: not a filter that is switched off
 				return $f;
 			}
 		}
@@ -239,6 +249,9 @@ class WooBeWoo_PF_Frontend4 {
 		if ( ! $q->get( 'orderby' ) || 'menu_order title' === $q->get( 'orderby' ) ) {
 			$q->set( 'orderby', 'post__in' );
 		}
+		if ( self::$addonCards ) {
+			$q->set( 'post_type', array( 'product', 'product_variation' ) ); // 4.2.0
+		}
 		$q->set( 'wpf4', 1 );
 	}
 
@@ -258,6 +271,9 @@ class WooBeWoo_PF_Frontend4 {
 		if ( empty( $args['orderby'] ) || 'menu_order title' === $args['orderby'] ) {
 			$args['orderby'] = 'post__in';
 		}
+		if ( self::$addonCards ) {
+			$args['post_type'] = array( 'product', 'product_variation' ); // 4.2.0
+		}
 		$args['wpf4'] = 1;
 		return $args;
 	}
@@ -274,7 +290,7 @@ class WooBeWoo_PF_Frontend4 {
 			return null;
 		}
 		$query = WooBeWoo_PF_Query::from_request();
-		if ( $query->is_empty() ) {
+		if ( $query->is_empty() && ! is_array( self::preset_ids( $filter['settings'] ) ) ) { // 4.2.0: hidden presets apply before any pick
 			$cache = null;
 			return null;
 		}
@@ -282,9 +298,17 @@ class WooBeWoo_PF_Frontend4 {
 		if ( ! self::$current ) {
 			self::begin_request( $filter, $query, self::page_context( $filter['settings'] ), $eng );
 		}
-		$cache = array_map( 'intval', (array) $eng->all_ids( $query->sort ) );
+		$cache            = array_map( 'intval', (array) $eng->all_ids( $query->sort ) );
+		self::$addonCards = $eng->cards();
 		return $cache;
 	}
+
+	/**
+	 * 4.2.0: the add-on grids' ids are variation cards.
+	 *
+	 * @var bool
+	 */
+	private static $addonCards = false;
 
 
 	public static function onFilterRestored() {
@@ -661,6 +685,85 @@ class WooBeWoo_PF_Frontend4 {
 	/**
 	 * Enabled blocks of a filter, with key, kind, taxonomy, display type and logic resolved.
 	 */
+	/**
+	 * 4.2.0: the 3.x block settings that hide a terms block and keep its chosen terms as a fixed condition
+	 * (Free in 3.4.7; the classic engine still applies them).
+	 */
+	private static function preset_of( $block ) {
+		$flags = array(
+			'wpfCategory'     => 'f_hidden_categories',
+			'wpfPerfectBrand' => 'f_hidden_brands',
+			'wpfBrand'        => 'f_hidden_brands',
+			'wpfAttribute'    => 'f_hidden_attributes',
+			'wpfTags'         => 'f_hidden_tags',
+		);
+		if ( empty( $block['id'] ) || ! isset( $flags[ $block['id'] ] ) || empty( $block['settings'] ) || ! is_array( $block['settings'] ) ) {
+			return null;
+		}
+		$raw = $block['settings'];
+		if ( empty( $raw[ $flags[ $block['id'] ] ] ) || 'false' === $raw[ $flags[ $block['id'] ] ] || empty( $raw['f_mlist[]'] ) ) {
+			return null;
+		}
+		$ids = array_values( array_filter( array_map( 'intval', is_array( $raw['f_mlist[]'] ) ? $raw['f_mlist[]'] : explode( ',', (string) $raw['f_mlist[]'] ) ) ) );
+		if ( ! $ids ) {
+			return null;
+		}
+		$nb = WooBeWoo_PF_Engine::normalize_block( $block, 0 );
+		if ( ! $nb || empty( $nb['taxonomy'] ) || ! taxonomy_exists( $nb['taxonomy'] ) ) {
+			return null;
+		}
+		if ( ! empty( $raw['f_mlist_with_children'] ) && 'false' !== $raw['f_mlist_with_children'] && is_taxonomy_hierarchical( $nb['taxonomy'] ) ) {
+			foreach ( $ids as $id ) {
+				$kids = get_term_children( $id, $nb['taxonomy'] );
+				if ( is_array( $kids ) ) {
+					$ids = array_merge( $ids, array_map( 'intval', $kids ) );
+				}
+			}
+		}
+		return array(
+			'taxonomy' => $nb['taxonomy'],
+			'terms'    => array_values( array_unique( $ids ) ),
+		);
+	}
+
+	/**
+	 * 4.2.0: product ids the filter's hidden preset blocks allow (each block narrows: AND between blocks, OR inside
+	 * one), or null when it has none. Blocks a site may not draw (the Brand block without Pro) are skipped.
+	 *
+	 * @since 4.2.0
+	 */
+	public static function preset_ids( $settings ) {
+		global $wpdb;
+		$s     = ( isset( $settings['settings'] ) && is_array( $settings['settings'] ) ) ? $settings['settings'] : (array) $settings;
+		static $cache = array();
+		$ck = empty( $s['filters']['order'] ) ? '' : md5( (string) $s['filters']['order'] . '|' . WooBeWoo_PF_Index::version() );
+		if ( '' === $ck ) {
+			return null;
+		}
+		if ( array_key_exists( $ck, $cache ) ) {
+			return $cache[ $ck ];
+		}
+		$order = json_decode( $s['filters']['order'], true );
+		$ids   = null;
+		foreach ( (array) $order as $block ) {
+			if ( ! is_array( $block ) || empty( $block['id'] ) || ! self::block_setting( $block, 'f_enable' ) ) {
+				continue;
+			}
+			if ( ! apply_filters( 'woobewoo_pf_frontend4_block_allowed', 'wpfBrand' !== $block['id'], $block ) ) {
+				continue;
+			}
+			$p = self::preset_of( $block );
+			if ( ! $p ) {
+				continue;
+			}
+			$t     = WooBeWoo_PF_Index::tables();
+			$found = array_map( 'intval', (array) $wpdb->get_col( $wpdb->prepare( "SELECT DISTINCT p.root_id FROM {$t['terms']} x INNER JOIN {$t['products']} p ON p.product_id = x.product_id WHERE x.taxonomy = %s AND x.term_id IN (" . implode( ',', $p['terms'] ) . ')', $p['taxonomy'] ) ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, PluginCheck.Security.DirectDB.UnescapedDBParameter -- our own index tables; term ids are cast to int
+			$ids   = null === $ids ? $found : array_values( array_intersect( $ids, $found ) );
+		}
+		$cache[ $ck ] = $ids;
+		return $ids;
+	}
+
 	public static function blocks( $settings ) {
 		$s     = ( isset( $settings['settings'] ) && is_array( $settings['settings'] ) ) ? $settings['settings'] : (array) $settings;
 		$order = empty( $s['filters']['order'] ) ? array() : json_decode( $s['filters']['order'], true );
@@ -681,6 +784,10 @@ class WooBeWoo_PF_Frontend4 {
 			}
 			$enabled = self::block_setting( $block, 'f_enable' );
 			if ( ! $enabled ) {
+				continue;
+			}
+			// 4.2.0: a 3.x "hide the block and keep the chosen terms" block is not drawn; presets() applies its terms.
+			if ( self::preset_of( $block ) ) {
 				continue;
 			}
 			// A second search box gets its own key (q2, cf_<key>-2), the same rule as the engine.
@@ -940,6 +1047,16 @@ class WooBeWoo_PF_Frontend4 {
 	}
 
 	/**
+	 * 4.2.0: true for a taxonomy a product archive page can be about (registered for products, publicly viewable).
+	 *
+	 * @since 4.2.0
+	 */
+	public static function context_taxonomy_ok( $tax ) {
+		$t = is_string( $tax ) && '' !== $tax ? get_taxonomy( $tax ) : false;
+		return $t && in_array( 'product', (array) $t->object_type, true ) && is_taxonomy_viewable( $t );
+	}
+
+	/**
 	 * Context from the JSON the storefront script sends back (sanitized).
 	 */
 	public static function sanitize_context( $raw ) {
@@ -951,11 +1068,14 @@ class WooBeWoo_PF_Frontend4 {
 			'search'       => '',
 			'all_products' => ! empty( $in['all_products'] ),
 			'base'         => '',
-			'title'        => isset( $in['title'] ) ? sanitize_text_field( (string) $in['title'] ) : '',
+			'title'        => isset( $in['title'] ) && is_scalar( $in['title'] ) ? WooBeWoo_PF_Query::clean_text( (string) $in['title'] ) : '', // 4.2.0: clean_text(), as the search text
 			'k'            => isset( $in['k'] ) ? preg_replace( '/[^a-f0-9]/', '', (string) $in['k'] ) : '', // 4.1.0: the page key
 		);
-		if ( ! empty( $in['taxonomy'] ) && taxonomy_exists( sanitize_key( $in['taxonomy'] ) ) && ! empty( $in['term_id'] ) ) {
-			$ctx['taxonomy'] = sanitize_key( $in['taxonomy'] );
+		// 4.2.0: only what a real page can be: a term of a product taxonomy that has public archive pages. Before, any
+		// registered taxonomy was taken, so a visitor could read the slugs (and the products) of a private one.
+		$tax = ! empty( $in['taxonomy'] ) && is_scalar( $in['taxonomy'] ) ? sanitize_key( (string) $in['taxonomy'] ) : '';
+		if ( '' !== $tax && ! empty( $in['term_id'] ) && is_scalar( $in['term_id'] ) && self::context_taxonomy_ok( $tax ) && term_exists( (int) $in['term_id'], $tax ) ) {
+			$ctx['taxonomy'] = $tax;
 			$ctx['term_id']  = (int) $in['term_id'];
 		}
 		if ( ! empty( $in['search'] ) && is_scalar( $in['search'] ) ) {
@@ -996,7 +1116,12 @@ class WooBeWoo_PF_Frontend4 {
 		if ( null === $secret ) {
 			$secret = (string) get_option( 'wpf4_query_secret', '' );
 			if ( strlen( $secret ) < 32 ) {
-				add_option( 'wpf4_query_secret', wp_generate_password( 48, false ), '', true );
+				// 4.2.0: a stored secret that is too short is replaced (add_option() kept it).
+				if ( '' === $secret ) {
+					add_option( 'wpf4_query_secret', wp_generate_password( 48, false ), '', true );
+				} else {
+					update_option( 'wpf4_query_secret', wp_generate_password( 48, false ), true );
+				}
 				$secret = (string) get_option( 'wpf4_query_secret', '' );
 			}
 		}
@@ -1017,6 +1142,15 @@ class WooBeWoo_PF_Frontend4 {
 	/**
 	 * Engine for a filter row, query and page context.
 	 */
+	/**
+	 * 4.2.0: "Show each variation as its own product" with Pro's "One card per matching variation" on the 4.0 engine.
+	 *
+	 * @since 4.2.0
+	 */
+	public static function variation_cards( $settings ) {
+		return (bool) apply_filters( 'woobewoo_pf_engine_variation_cards', false, $settings );
+	}
+
 	public static function make_engine( $filter, $query = null, $ctx = null ) {
 		$query = $query ? $query : WooBeWoo_PF_Query::from_request();
 		$ctx   = null === $ctx ? self::page_context( $filter['settings'] ) : $ctx;
@@ -1029,6 +1163,8 @@ class WooBeWoo_PF_Frontend4 {
 			'all_products'           => ! empty( $ctx['all_products'] ),
 			// 4.1.4: "Show each variation as its own product" is Pro again (as before 4.0): Pro answers.
 			'variations_as_products' => (bool) apply_filters( 'woobewoo_pf_engine_variations_as_products', false, $filter['settings'] ),
+			// 4.2.0: one card per matching variation (Pro), once something is picked (as the classic engine).
+			'variation_cards'        => self::variation_cards( $filter['settings'] ) && $query->has_filters(),
 			'default_sort'           => self::default_sort( $filter['settings'], $blocks ), // 4.1.0
 			// 4.1.4: out of stock products last under every sort; PRO answers from its Sort by block setting.
 			'stock_first'            => (bool) apply_filters( 'woobewoo_pf_engine_stock_first', false, $filter['settings'], $blocks ),
@@ -1041,6 +1177,12 @@ class WooBeWoo_PF_Frontend4 {
 			$ectx['include']     = $searchIds ? $searchIds : array( 0 );
 			$ectx['search_term'] = $ectx['search'];
 			$ectx['search']      = '';
+		}
+		// 4.2.0: 3.x hidden preset blocks (chosen categories, brands, attribute values or tags) narrow every answer.
+		$preset = self::preset_ids( $filter['settings'] );
+		if ( is_array( $preset ) ) {
+			$ectx['include'] = isset( $ectx['include'] ) ? array_values( array_intersect( array_map( 'intval', (array) $ectx['include'] ), $preset ) ) : $preset;
+			$ectx['include'] = $ectx['include'] ? $ectx['include'] : array( 0 );
 		}
 		$ectx   = apply_filters( 'woobewoo_pf_frontend4_engine_context', $ectx, $filter, $ctx );
 		// 4.1.0: the normalized blocks go in as they are (unique keys, block positions for 3.x links).
@@ -1298,10 +1440,10 @@ class WooBeWoo_PF_Frontend4 {
 		$eng   = self::make_engine( $filter, $query, $ctx );
 		self::begin_request( $filter, $query, $ctx, $eng );
 		$mode = self::setting( $filter['settings'], 'pagination_mode' );
-		if ( $query->is_empty() ) {
+		if ( $query->is_empty() && ! is_array( self::preset_ids( $filter['settings'] ) ) ) { // 4.2.0: hidden presets apply before any pick
 			// "Show more" / infinite scroll: a reload or Back with page N in the URL shows pages 1..N.
 			if ( 'pages' !== $mode && $query->page > 1 ) {
-				$q->set( 'posts_per_page', WooBeWoo_PF_Engine::per_page( (int) self::setting( $filter['settings'], 'count_product_shop' ) ) * $query->page );
+				$q->set( 'posts_per_page', WooBeWoo_PF_Engine::per_page( (int) self::setting( $filter['settings'], 'count_product_shop' ) ) * min( 50, (int) $query->page ) ); // 4.2.0: capped
 				$q->set( 'paged', 1 );
 			}
 			// 4.1.4: "Products in stock come first" also on the page as WooCommerce lists it (nothing picked yet).
@@ -1321,6 +1463,14 @@ class WooBeWoo_PF_Frontend4 {
 		$ids = $ids ? $ids : array( 0 );
 		$q->set( 'post__in', $ids );
 		self::$mainPostIn['set'] = $ids;
+		if ( $eng->cards() ) {
+			// 4.2.0: variation cards are product_variation posts, without the category of their product (the engine
+			// already kept the archive's products).
+			$q->set( 'post_type', array( 'product', 'product_variation' ) );
+			if ( $ctx['taxonomy'] ) {
+				self::drop_archive_term( $q, $ctx['taxonomy'] );
+			}
+		}
 		$q->set( 'orderby', 'post__in' );
 		$q->set( 'order', 'ASC' );
 		$q->set( 'wpf4', 1 );
@@ -1332,7 +1482,7 @@ class WooBeWoo_PF_Frontend4 {
 		}
 		$per  = WooBeWoo_PF_Engine::per_page( (int) self::setting( $filter['settings'], 'count_product_shop' ) ); // 4.1.0: the filter's own count
 		if ( 'pages' !== $mode && $query->page > 1 ) {
-			$q->set( 'posts_per_page', $per * $query->page );
+			$q->set( 'posts_per_page', $per * min( 50, (int) $query->page ) ); // 4.2.0: capped
 			$q->set( 'paged', 1 );
 		} else {
 			// 4.0.1: page 1 keeps paged = 0, as WordPress sets it, so WooCommerce still prints the category description.
@@ -1446,7 +1596,7 @@ class WooBeWoo_PF_Frontend4 {
 			return $vars;
 		}
 		$query = WooBeWoo_PF_Query::from_request();
-		if ( $query->is_empty() ) {
+		if ( $query->is_empty() && ! is_array( self::preset_ids( $filter['settings'] ) ) ) { // 4.2.0: hidden presets apply before any pick
 			return $vars;
 		}
 		$eng = self::make_engine( $filter, $query );
@@ -1456,6 +1606,10 @@ class WooBeWoo_PF_Frontend4 {
 		$ids              = $eng->all_ids( $query->sort );
 		$vars['post__in'] = $ids ? $ids : array( 0 );
 		$vars['orderby']  = 'post__in';
+		if ( $eng->cards() ) {
+			$vars['post_type'] = array( 'product', 'product_variation' ); // 4.2.0
+			unset( $vars['tax_query'] );
+		}
 		if ( $query->page > 1 ) {
 			$vars['paged'] = (int) $query->page;
 		}
@@ -1472,7 +1626,7 @@ class WooBeWoo_PF_Frontend4 {
 			return $args;
 		}
 		$query = WooBeWoo_PF_Query::from_request();
-		if ( $query->is_empty() ) {
+		if ( $query->is_empty() && ! is_array( self::preset_ids( $filter['settings'] ) ) ) { // 4.2.0: hidden presets apply before any pick
 			return $args;
 		}
 		$eng = self::make_engine( $filter, $query );
@@ -1482,6 +1636,9 @@ class WooBeWoo_PF_Frontend4 {
 		$ids              = $eng->all_ids( $query->sort );
 		$args['post__in'] = $ids ? $ids : array( 0 );
 		$args['orderby']  = 'post__in';
+		if ( $eng->cards() ) {
+			$args['post_type'] = array( 'product', 'product_variation' ); // 4.2.0
+		}
 		if ( $query->page > 1 ) {
 			$args['paged'] = (int) $query->page;
 		}
@@ -1612,7 +1769,18 @@ class WooBeWoo_PF_Frontend4 {
 			$out['pages']       = (int) $page['pages'];
 			$out['per_page']    = $per;
 			$setup              = self::card_setup( $ctx );
+			// 4.2.0: WooCommerce builds "Add to cart" links on the current address, here admin-ajax.php: they go on the
+			// page's own filtered address instead (shops without AJAX add to cart, shoppers without JavaScript).
+			$pageUrl = $out['url'];
+			$atc     = function ( $url, $product = null ) use ( $pageUrl ) {
+				if ( is_string( $url ) && false !== strpos( $url, 'admin-ajax.php' ) && $product instanceof WC_Product ) {
+					return add_query_arg( 'add-to-cart', $product->get_id(), $pageUrl );
+				}
+				return $url;
+			};
+			add_filter( 'woocommerce_product_add_to_cart_url', $atc, 20, 2 );
 			$out['html']        = self::render_products( $page['ids'], $page, $filter );
+			remove_filter( 'woocommerce_product_add_to_cart_url', $atc, 20 );
 			self::card_setup_end( $setup );
 			$out['result_count_html'] = self::result_count_html( $page );
 			$out['pagination_html']   = 'pages' === $mode ? self::pagination_html( $query, $page, $base ) : '';
@@ -1955,7 +2123,7 @@ class WooBeWoo_PF_Frontend4 {
 			remove_filter( 'posts_clauses_request', array( self::$module, 'addFilterClausesRequest' ), 10 );
 		}
 		$args = array(
-			'post_type'           => 'product',
+			'post_type'           => self::variation_cards( $settings ) ? array( 'product', 'product_variation' ) : 'product', // 4.2.0: variation cards
 			'post_status'         => 'publish',
 			'post__in'            => array_map( 'intval', $ids ),
 			'orderby'             => 'post__in',
@@ -2076,6 +2244,11 @@ class WooBeWoo_PF_Frontend4 {
 		if ( ! self::$rootTokens ) {
 			return;
 		}
+		// 4.2.0 (Zendesk 40486): the same tokens as a data block. Script optimizers that delay or defer inline
+		// JavaScript (WP Rocket "Delay JavaScript execution" and the like) held the line below back while the filter
+		// script ran, so every filter on the page was switched off as unlisted. A data block is not JavaScript:
+		// they leave it in place, and page content cannot create a script element of any type. Tokens are [A-Za-z0-9].
+		echo '<script type="application/json" class="wpf4-roots">' . wp_json_encode( array_values( self::$rootTokens ) ) . "</script>\n"; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- JSON list of our own random tokens.
 		$js = 'var wpf4Roots = (Array.isArray(window.wpf4Roots) ? window.wpf4Roots : []).concat(' . wp_json_encode( array_values( self::$rootTokens ) ) . ');';
 		if ( wp_script_is( 'woobewoo-pf-frontend-4', 'enqueued' ) && ! wp_script_is( 'woobewoo-pf-frontend-4', 'done' ) ) {
 			wp_add_inline_script( 'woobewoo-pf-frontend-4', $js, 'before' );
@@ -2110,9 +2283,8 @@ class WooBeWoo_PF_Frontend4 {
 		 * @param array $filter The filter shown on this page.
 		 */
 		do_action( 'woobewoo_pf_frontend4_enqueue', $filter );
-		wp_localize_script(
-			'woobewoo-pf-frontend-4',
-			'wpf4Config',
+		// 4.2.0: built once, printed twice: as the wpf4Config global and as a data block (print_config_block()).
+		self::$config = (
 			array(
 				'ajax'      => admin_url( 'admin-ajax.php' ),
 				'action'    => self::AJAX_QUERY,
@@ -2198,6 +2370,31 @@ class WooBeWoo_PF_Frontend4 {
 				),
 			)
 		);
+		wp_localize_script( 'woobewoo-pf-frontend-4', 'wpf4Config', self::$config );
+		add_action( 'wp_print_footer_scripts', array( __CLASS__, 'print_config_block' ), 4 );
+		add_action( 'admin_print_footer_scripts', array( __CLASS__, 'print_config_block' ), 4 );
+	}
+
+	/**
+	 * 4.2.0: the storefront script's settings a second time, as a data block. The script reads wpf4Config only when
+	 * it is a plain object; when a script optimizer holds the inline line back, or page markup put an element with
+	 * that id in its place, it reads this block instead. Optimizers leave a data block alone and page content cannot
+	 * create a script element of any type. Same values as wp_localize_script() prints (top-level scalars as text).
+	 *
+	 * @since 4.2.0
+	 */
+	public static function print_config_block() {
+		if ( ! self::$config ) {
+			return;
+		}
+		$data = self::$config;
+		foreach ( $data as $k => $v ) {
+			if ( is_scalar( $v ) ) {
+				$data[ $k ] = html_entity_decode( (string) $v, ENT_QUOTES, 'UTF-8' );
+			}
+		}
+		echo '<script type="application/json" class="wpf4-config">' . wp_json_encode( $data, JSON_HEX_TAG | JSON_HEX_AMP ) . "</script>\n"; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- JSON with < > & as \u escapes, inside a data block
+		self::$config = null;
 	}
 
 	/* ------------------------------------------------------------------ accessibility report */
